@@ -6,16 +6,16 @@ fn main() -> ExitCode {
         usage();
         return ExitCode::from(2);
     };
-    if command != "run" {
+    if command != "run" && command != "check" {
         usage();
         return ExitCode::from(2);
     }
     let Some(path) = args.next() else {
-        eprintln!("usage: runa run <file.rua>");
+        usage();
         return ExitCode::from(2);
     };
     if args.next().is_some() {
-        eprintln!("usage: runa run <file.rua>");
+        usage();
         return ExitCode::from(2);
     }
     if !path.ends_with(".rua") {
@@ -23,34 +23,37 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let program = match runa::compile_file(&path) {
-        Ok(p) => p,
-        Err(e) => {
+        Ok(program) => program,
+        Err(error) => {
             eprintln!(
                 "{path}:{}:{}: {:?}: {}",
-                e.position.line,
-                e.position.column,
-                e.kind(),
-                e.message
+                error.position.line,
+                error.position.column,
+                error.kind(),
+                error.message
             );
             return ExitCode::FAILURE;
         }
     };
+    if command == "check" {
+        return ExitCode::SUCCESS;
+    }
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     match runa::run(&program, &mut out, 100_000_000) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(error) => {
             eprintln!(
                 "{path}:{}:{}: {:?}: {}",
-                e.position.line,
-                e.position.column,
-                e.kind(),
-                e.message
+                error.position.line,
+                error.position.column,
+                error.kind(),
+                error.message
             );
             ExitCode::FAILURE
         }
     }
 }
 fn usage() {
-    eprintln!("usage: runa run <file.rua>");
+    eprintln!("usage: runa <run|check> <file.rua>");
 }

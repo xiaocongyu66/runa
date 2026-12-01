@@ -316,6 +316,59 @@ fn short_circuit_budget_error_uses_operator_position() {
 }
 
 #[test]
+fn cli_check_compiles_without_running_and_rejects_invalid_input() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!(
+        "runa-check-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("check.rua");
+    fs::write(&path, "print(\"must not run\")").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+
+    fs::write(&path, "print(missing)").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .starts_with(&format!("{}:1:7: Name:", path.display()))
+    );
+
+    for arguments in [vec!["check"], vec!["check", "a.rua", "extra"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_runa"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("usage: runa <run|check> <file.rua>")
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("check")
+        .arg(root.join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(".rua extension"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cli_runs_example_and_rejects_non_runa_files() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = Command::new(env!("CARGO_BIN_EXE_runa"))
