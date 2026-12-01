@@ -1,0 +1,23 @@
+[package]
+name = "runa"
+version = "0.1.0"
+edition = "2024"
+description = "A portable bytecode scripting language"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "runa"
+path = "src/lib.rs"
+
+[[bin]]
+name = "runa"
+path = "src/main.rs"
+
+[[bench]]
+name = "vm_loop"
+harness = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+
