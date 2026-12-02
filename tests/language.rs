@@ -415,9 +415,9 @@ fn cli_check_compiles_without_running_and_rejects_invalid_input() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("usage: runa <run|check> <file.rua>")
-        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(
+            "usage: runa <run|check> <file.rua|file.ruac> | runa compile <input.rua> <output.ruac>"
+        ));
     }
     let output = Command::new(env!("CARGO_BIN_EXE_runa"))
         .arg("check")
@@ -426,6 +426,69 @@ fn cli_check_compiles_without_running_and_rejects_invalid_input() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains(".rua extension"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_compiles_and_runs_versioned_bytecode() {
+    let dir = std::env::temp_dir().join(format!(
+        "runa-bytecode-cli-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.rua");
+    let bytecode = dir.join("main.ruac");
+    fs::write(&source, "print(40 + 2)").unwrap();
+
+    let compiled = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("compile")
+        .arg(&source)
+        .arg(&bytecode)
+        .output()
+        .unwrap();
+    assert_eq!(compiled.status.code(), Some(0));
+    assert!(compiled.stdout.is_empty());
+    assert!(compiled.stderr.is_empty());
+
+    let source_run = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    let bytecode_run = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("run")
+        .arg(&bytecode)
+        .output()
+        .unwrap();
+    assert_eq!(source_run.status.code(), Some(0));
+    assert_eq!(bytecode_run.status.code(), Some(0));
+    assert_eq!(bytecode_run.stdout, source_run.stdout);
+    assert!(bytecode_run.stderr.is_empty());
+
+    fs::write(&bytecode, b"not bytecode").unwrap();
+    let invalid = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("run")
+        .arg(&bytecode)
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid bytecode magic"));
+
+    for arguments in [
+        vec!["compile"],
+        vec!["compile", "a.rua", "b.ruac", "extra"],
+        vec!["compile", "a.txt", "b.ruac"],
+        vec!["compile", "a.rua", "b.rua"],
+        vec!["check", "a.ruac"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_runa"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -448,7 +511,7 @@ fn cli_runs_example_and_rejects_non_runa_files() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains(".rua extension"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(".rua or .ruac extension"));
 }
 
 #[test]
@@ -540,6 +603,22 @@ fn file_modules_share_diamond_dependency_and_cli_runs_entry() {
     let output = Command::new(env!("CARGO_BIN_EXE_runa"))
         .arg("run")
         .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"14\n");
+
+    let bytecode = dir.join("main.ruac");
+    let compiled = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("compile")
+        .arg(&root)
+        .arg(&bytecode)
+        .output()
+        .unwrap();
+    assert_eq!(compiled.status.code(), Some(0));
+    let output = Command::new(env!("CARGO_BIN_EXE_runa"))
+        .arg("run")
+        .arg(&bytecode)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
