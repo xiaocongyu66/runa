@@ -10,6 +10,67 @@ fn execute(source: &str) -> Result<String, runa::Error> {
 }
 
 #[test]
+fn versioned_bytecode_roundtrip_and_rejects_malformed_input() {
+    let source = "fn add(x: Int) -> Int { return x + 1 }\nprint(add(4))";
+    for fuse in [false, true] {
+        let program = runa::compile_with_fusion(source, fuse).unwrap();
+        let bytes = program.to_bytes().unwrap();
+        let decoded = runa::Program::from_bytes(&bytes).unwrap();
+        let mut original_output = Vec::new();
+        let mut decoded_output = Vec::new();
+        run(&program, &mut original_output, 1000).unwrap();
+        run(&decoded, &mut decoded_output, 1000).unwrap();
+        assert_eq!(decoded_output, original_output);
+    }
+
+    let program = compile("print(true)").unwrap();
+    let bytes = program.to_bytes().unwrap();
+    for invalid in [
+        &bytes[..bytes.len() - 1],
+        &[bytes.as_slice(), &[0]].concat(),
+    ] {
+        assert!(runa::Program::from_bytes(invalid).is_err());
+    }
+    let mut invalid_magic = bytes.clone();
+    invalid_magic[0] ^= 1;
+    assert!(runa::Program::from_bytes(&invalid_magic).is_err());
+    let mut invalid_version = bytes.clone();
+    invalid_version[4] = 2;
+    assert!(runa::Program::from_bytes(&invalid_version).is_err());
+    let mut invalid_opcode = bytes.clone();
+    invalid_opcode[38] = 255;
+    assert!(runa::Program::from_bytes(&invalid_opcode).is_err());
+    let mut invalid_bool = bytes.clone();
+    invalid_bool[39] = 2;
+    assert!(runa::Program::from_bytes(&invalid_bool).is_err());
+    let mut invalid_position = bytes;
+    invalid_position[41..49].copy_from_slice(&1_000_001u64.to_le_bytes());
+    assert!(runa::Program::from_bytes(&invalid_position).is_err());
+
+    let string_program = compile("print(\"é\")").unwrap();
+    let mut invalid_utf8 = string_program.to_bytes().unwrap();
+    let string_offset = invalid_utf8.len() - 2;
+    invalid_utf8[string_offset] = 0xff;
+    assert!(runa::Program::from_bytes(&invalid_utf8).is_err());
+
+    let count_offset = 6;
+    let mut excessive_count = program.to_bytes().unwrap();
+    excessive_count[count_offset..count_offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(runa::Program::from_bytes(&excessive_count).is_err());
+}
+
+#[test]
+fn bytecode_roundtrip_preserves_runtime_error_position() {
+    let program = compile("\nprint(1 / 0)").unwrap();
+    let bytes = program.to_bytes().unwrap();
+    let decoded = runa::Program::from_bytes(&bytes).unwrap();
+    let original_error = run(&program, &mut Vec::new(), 100).unwrap_err();
+    let decoded_error = run(&decoded, &mut Vec::new(), 100).unwrap_err();
+    assert_eq!(original_error.kind(), decoded_error.kind());
+    assert_eq!(original_error.position(), decoded_error.position());
+}
+
+#[test]
 fn integer_boolean_string_and_precedence() {
     assert_eq!(
         execute("let n = 2 + 3 * 4\nprint(n)\nprint(true)\nprint(\"runa\")\nprint(1_000 == 1000)")

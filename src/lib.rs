@@ -1,3 +1,4 @@
+mod bytecode;
 mod bytecode_verify;
 mod compiler;
 mod lexer;
@@ -105,6 +106,14 @@ pub struct Program {
 }
 
 impl Program {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        bytecode::encode(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        bytecode::decode(bytes)
+    }
+
     fn verify(&self) -> Result<(), Error> {
         crate::bytecode_verify::verify(
             &self.code.iter().map(vm::verify_op).collect::<Vec<_>>(),
