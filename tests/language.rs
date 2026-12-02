@@ -71,6 +71,40 @@ fn bytecode_roundtrip_preserves_runtime_error_position() {
 }
 
 #[test]
+fn vm_value_slot_budget_checks_initial_locals_calls_and_operand_growth() {
+    let program = compile("let first = 1\nlet second = 2\nprint(first + second)").unwrap();
+    let mut output = Vec::new();
+    runa::run_with_value_slot_limit(&program, &mut output, 100, 4).unwrap();
+    assert_eq!(output, b"3\n");
+    let error = runa::run_with_value_slot_limit(&program, &mut Vec::new(), 100, 3).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Resource);
+    assert_eq!(error.position(), Position { line: 1, column: 1 });
+
+    let expression = compile("print(1 + 2)").unwrap();
+    let error = runa::run_with_value_slot_limit(&expression, &mut Vec::new(), 100, 1).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Resource);
+    assert_eq!(error.position(), Position { line: 1, column: 1 });
+    let mut output = Vec::new();
+    runa::run_with_value_slot_limit(&expression, &mut output, 100, 2).unwrap();
+    assert_eq!(output, b"3\n");
+
+    let function = compile(
+        "fn add(a: Int, b: Int) -> Int { let temp = a; return temp + b }\nprint(add(2, 3))",
+    )
+    .unwrap();
+    let error = runa::run_with_value_slot_limit(&function, &mut Vec::new(), 100, 2).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Resource);
+    assert_eq!(error.position(), Position { line: 2, column: 7 });
+    let mut output = Vec::new();
+    runa::run_with_value_slot_limit(&function, &mut output, 100, 5).unwrap();
+    assert_eq!(output, b"5\n");
+
+    let mut output = Vec::new();
+    runa::run_with_value_slot_limit(&function, &mut output, 100, 5).unwrap();
+    assert_eq!(output, b"5\n");
+}
+
+#[test]
 fn integer_boolean_string_and_precedence() {
     assert_eq!(
         execute("let n = 2 + 3 * 4\nprint(n)\nprint(true)\nprint(\"runa\")\nprint(1_000 == 1000)")

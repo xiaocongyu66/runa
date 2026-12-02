@@ -159,6 +159,15 @@ pub fn run<W: Write>(
     vm::run(program, output, instruction_limit)
 }
 
+pub fn run_with_value_slot_limit<W: Write>(
+    program: &Program,
+    output: &mut W,
+    instruction_limit: u64,
+    value_slot_limit: usize,
+) -> Result<(), Error> {
+    vm::run_with_value_slot_limit(program, output, instruction_limit, value_slot_limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

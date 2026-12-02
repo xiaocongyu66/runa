@@ -51,6 +51,7 @@ fn host_io_err(p: Position, m: &str) -> Error {
 
 /// Maximum number of nested user-function calls at once.
 const MAX_CALL_DEPTH: usize = 1024;
+pub(crate) const DEFAULT_VALUE_SLOT_LIMIT: usize = 1_000_000;
 
 struct Frame {
     return_ip: usize,
@@ -63,7 +64,16 @@ pub fn run<W: Write>(
     output: &mut W,
     instruction_limit: u64,
 ) -> Result<(), Error> {
-    run_impl(program, output, instruction_limit)
+    run_with_value_slot_limit(program, output, instruction_limit, DEFAULT_VALUE_SLOT_LIMIT)
+}
+
+pub fn run_with_value_slot_limit<W: Write>(
+    program: &Program,
+    output: &mut W,
+    instruction_limit: u64,
+    value_slot_limit: usize,
+) -> Result<(), Error> {
+    run_impl(program, output, instruction_limit, value_slot_limit)
 }
 
 pub(crate) fn instruction_position(instruction: Instruction) -> Position {
@@ -133,9 +143,17 @@ fn run_impl<W: Write>(
     program: &Program,
     output: &mut W,
     instruction_limit: u64,
+    value_slot_limit: usize,
 ) -> Result<(), Error> {
     let mut stack: Vec<Value> = Vec::new();
-    let mut locals = vec![Value::Int(0); program.locals];
+    let initial_slots = program.locals;
+    if initial_slots > value_slot_limit {
+        return Err(resource_err(
+            Position { line: 1, column: 1 },
+            "VM value slot limit exceeded",
+        ));
+    }
+    let mut locals = vec![Value::Int(0); initial_slots];
     let mut frames: Vec<Frame> = Vec::new();
     let mut base = 0usize;
     let mut ip = 0usize;
@@ -159,7 +177,20 @@ fn run_impl<W: Write>(
                     ));
                 }
                 let new_base = locals.len();
-                locals.resize(new_base + info.locals, Value::Int(0));
+                let new_locals_len = new_base
+                    .checked_add(info.locals)
+                    .ok_or_else(|| resource_err(p, "VM value slot limit exceeded"))?;
+                let after_argument_transfer = stack
+                    .len()
+                    .checked_sub(argc)
+                    .ok_or_else(|| err(p, "verified call argument stack underflow"))?;
+                let total_slots = new_locals_len
+                    .checked_add(after_argument_transfer)
+                    .ok_or_else(|| resource_err(p, "VM value slot limit exceeded"))?;
+                if total_slots > value_slot_limit {
+                    return Err(resource_err(p, "VM value slot limit exceeded"));
+                }
+                locals.resize(new_locals_len, Value::Int(0));
                 for slot in (0..argc).rev() {
                     let value = stack.pop().unwrap();
                     locals[new_base + slot] = value;
@@ -182,14 +213,38 @@ fn run_impl<W: Write>(
                 let value = stack.pop().unwrap();
                 locals.truncate(frame.locals_len);
                 base = frame.base;
-                stack.push(value);
+                push_value(&mut stack, locals.len(), value_slot_limit, value, position)?;
                 ip = frame.return_ip;
             }
             Instruction::Halt => return Ok(()),
-            Instruction::Int(n) => stack.push(Value::Int(n)),
-            Instruction::Bool(b) => stack.push(Value::Bool(b)),
-            Instruction::Str(i) => stack.push(Value::Str(i)),
-            Instruction::Load(i) => stack.push(locals[base + i]),
+            Instruction::Int(n) => push_value(
+                &mut stack,
+                locals.len(),
+                value_slot_limit,
+                Value::Int(n),
+                position,
+            )?,
+            Instruction::Bool(b) => push_value(
+                &mut stack,
+                locals.len(),
+                value_slot_limit,
+                Value::Bool(b),
+                position,
+            )?,
+            Instruction::Str(i) => push_value(
+                &mut stack,
+                locals.len(),
+                value_slot_limit,
+                Value::Str(i),
+                position,
+            )?,
+            Instruction::Load(i) => push_value(
+                &mut stack,
+                locals.len(),
+                value_slot_limit,
+                locals[base + i],
+                position,
+            )?,
             Instruction::AddLocalsTo(dst, a, b, p) => {
                 let a = locals[base + a];
                 let b = locals[base + b];
@@ -237,7 +292,13 @@ fn run_impl<W: Write>(
                 _ => return Err(err(p, "branch condition must be boolean")),
             },
             Instruction::Not(p) => match stack.pop().unwrap() {
-                Value::Bool(b) => stack.push(Value::Bool(!b)),
+                Value::Bool(b) => push_value(
+                    &mut stack,
+                    locals.len(),
+                    value_slot_limit,
+                    Value::Bool(!b),
+                    p,
+                )?,
                 _ => return Err(err(p, "logical not requires a boolean")),
             },
             Instruction::AssertBool(p) => {
@@ -247,9 +308,13 @@ fn run_impl<W: Write>(
             }
             Instruction::Neg(p) => {
                 let a = pop_int(&mut stack, p)?;
-                stack.push(Value::Int(
-                    a.checked_neg().ok_or_else(|| err(p, "integer overflow"))?,
-                ));
+                push_value(
+                    &mut stack,
+                    locals.len(),
+                    value_slot_limit,
+                    Value::Int(a.checked_neg().ok_or_else(|| err(p, "integer overflow"))?),
+                    p,
+                )?;
             }
             op => {
                 let b = stack.pop().unwrap();
@@ -307,11 +372,30 @@ fn run_impl<W: Write>(
                     }
                     _ => unreachable!(),
                 };
-                stack.push(result);
+                push_value(&mut stack, locals.len(), value_slot_limit, result, p)?;
             }
         }
     }
 }
+fn push_value(
+    stack: &mut Vec<Value>,
+    locals_len: usize,
+    value_slot_limit: usize,
+    value: Value,
+    position: Position,
+) -> Result<(), Error> {
+    let total_slots = stack
+        .len()
+        .checked_add(locals_len)
+        .and_then(|slots| slots.checked_add(1))
+        .ok_or_else(|| resource_err(position, "VM value slot limit exceeded"))?;
+    if total_slots > value_slot_limit {
+        return Err(resource_err(position, "VM value slot limit exceeded"));
+    }
+    stack.push(value);
+    Ok(())
+}
+
 fn pop_int(stack: &mut Vec<Value>, p: Position) -> Result<i64, Error> {
     match stack.pop().unwrap() {
         Value::Int(n) => Ok(n),
