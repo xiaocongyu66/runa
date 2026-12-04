@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     Plain { pops: usize, pushes: usize },
+    Mutate { slot: usize, indices: usize },
     Peek,
     Constant(usize),
     Local(usize),
@@ -110,6 +111,15 @@ pub(crate) fn verify(
         let next = || region_next(ip, region_end, &invalid);
         let (pops, pushes, successors): (usize, usize, Vec<usize>) = match ops[ip] {
             Op::Plain { pops, pushes } => (pops, pushes, next()?),
+            Op::Mutate { slot, indices } => {
+                let required = indices
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("mutation operand count overflow"))?;
+                if slot >= region_locals || depth < required {
+                    return Err(invalid("invalid mutation operands"));
+                }
+                (required, 0, next()?)
+            }
             Op::Peek => {
                 if depth == 0 {
                     return Err(invalid("operand stack underflow"));

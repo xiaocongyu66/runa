@@ -19,6 +19,8 @@ pub enum Kind {
     From,
     As,
     Return,
+    Match,
+    Question,
     True,
     False,
     Plus,
@@ -38,6 +40,9 @@ pub enum Kind {
     GreaterEqual,
     LeftParen,
     RightParen,
+    LeftBracket,
+    RightBracket,
+    Dot,
     Comma,
     Colon,
     Arrow,
@@ -170,6 +175,7 @@ pub fn scan(source: &str) -> Result<Vec<Token>, Error> {
                     "from" => Kind::From,
                     "as" => Kind::As,
                     "return" => Kind::Return,
+                    "match" => Kind::Match,
                     "true" => Kind::True,
                     "false" => Kind::False,
                     _ => Kind::Ident(text),
@@ -242,7 +248,7 @@ pub fn scan(source: &str) -> Result<Vec<Token>, Error> {
                 });
             }
             '+' | '-' | '*' | '/' | '%' | '(' | ')' | ',' | ':' | '{' | '}' | ';' | '=' | '!'
-            | '<' | '>' | '&' | '|' => {
+            | '<' | '>' | '&' | '|' | '[' | ']' | '.' | '?' => {
                 column += 1;
                 let next = chars.peek().map(|(_, c)| *c);
                 let next_eq = next == Some('=') && matches!(ch, '=' | '!' | '<' | '>');
@@ -262,6 +268,10 @@ pub fn scan(source: &str) -> Result<Vec<Token>, Error> {
                     ('%', _, _) => Kind::Percent,
                     ('(', _, _) => Kind::LeftParen,
                     (')', _, _) => Kind::RightParen,
+                    ('[', _, _) => Kind::LeftBracket,
+                    (']', _, _) => Kind::RightBracket,
+                    ('.', _, _) => Kind::Dot,
+                    ('?', _, _) => Kind::Question,
                     (',', _, _) => Kind::Comma,
                     (':', _, _) => Kind::Colon,
                     ('{', _, _) => Kind::LeftBrace,

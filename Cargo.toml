@@ -17,6 +17,18 @@ path = "src/main.rs"
 name = "vm_loop"
 harness = false
 
+[[bench]]
+name = "value_copy"
+harness = false
+
+[[bench]]
+name = "closures"
+harness = false
+
+[[bench]]
+name = "budget"
+harness = false
+
 [profile.release]
 lto = true
 codegen-units = 1
