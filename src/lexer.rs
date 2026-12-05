@@ -20,6 +20,9 @@ pub enum Kind {
     As,
     Return,
     Match,
+    For,
+    Trait,
+    Impl,
     Question,
     True,
     False,
@@ -43,6 +46,7 @@ pub enum Kind {
     LeftBracket,
     RightBracket,
     Dot,
+    DotDot,
     Comma,
     Colon,
     Arrow,
@@ -176,6 +180,9 @@ pub fn scan(source: &str) -> Result<Vec<Token>, Error> {
                     "as" => Kind::As,
                     "return" => Kind::Return,
                     "match" => Kind::Match,
+                    "for" => Kind::For,
+                    "trait" => Kind::Trait,
+                    "impl" => Kind::Impl,
                     "true" => Kind::True,
                     "false" => Kind::False,
                     _ => Kind::Ident(text),
@@ -252,7 +259,7 @@ pub fn scan(source: &str) -> Result<Vec<Token>, Error> {
                 column += 1;
                 let next = chars.peek().map(|(_, c)| *c);
                 let next_eq = next == Some('=') && matches!(ch, '=' | '!' | '<' | '>');
-                let next_same = next == Some(ch) && matches!(ch, '&' | '|');
+                let next_same = next == Some(ch) && matches!(ch, '&' | '|' | '.');
                 let arrow = ch == '-' && next == Some('>');
                 if next_eq || next_same || arrow {
                     let (offset, c) = chars.next().unwrap();
@@ -270,6 +277,7 @@ pub fn scan(source: &str) -> Result<Vec<Token>, Error> {
                     (')', _, _) => Kind::RightParen,
                     ('[', _, _) => Kind::LeftBracket,
                     (']', _, _) => Kind::RightBracket,
+                    ('.', _, true) => Kind::DotDot,
                     ('.', _, _) => Kind::Dot,
                     ('?', _, _) => Kind::Question,
                     (',', _, _) => Kind::Comma,

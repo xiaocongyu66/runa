@@ -1,5 +1,5 @@
 use super::{Compiler, LoopContext};
-use crate::{Error, Position, parser::Stmt, semantic::terminates, vm::Instruction};
+use crate::{Error, Position, parser::Expr, parser::Stmt, semantic::terminates, vm::Instruction};
 
 impl Compiler {
     pub(super) fn statement(
@@ -416,6 +416,24 @@ impl Compiler {
                     })?;
                 self.code.push(Instruction::DropSlot(slot, span.position));
             }
+            Stmt::Trait { .. } => {
+                // Declarations only: no code is generated, and the semantic
+                // layer has already checked every impl against them.
+            }
+            Stmt::Impl { .. } => {
+                // Methods are compiled as ordinary functions by the driver in
+                // `compiler::mod`, which owns the code layout.
+            }
+            Stmt::For {
+                binding: _,
+                iterable,
+                body,
+                node_id,
+                temp_ids,
+                span,
+            } => {
+                self.for_in(*node_id, iterable, body, temp_ids, span.position)?;
+            }
             Stmt::Block(body) => {
                 self.push_scope(Position { line: 1, column: 1 });
                 self.statements(body)?;
@@ -494,5 +512,188 @@ impl Compiler {
         self.statements(&arm.body)?;
         self.pop_scope(!terminates(&arm.body), position);
         Ok(())
+    }
+
+    /// Lowers `for x in <iterable> { ... }`.
+    ///
+    /// Both legal iterables collapse to one loop shape: a cursor that starts at
+    /// the first position, a bound it stops at, and a projection from cursor to
+    /// element. For an array the projection is an index into the snapshot, so
+    /// `for x in xs` yields `xs[0]`, `xs[1]`, ... For a range the cursor *is*
+    /// the element and the bound is the end, so `for i in a..b` yields
+    /// `a`, `a + 1`, ... and the loop variable is simply the counter.
+    ///
+    /// The bound is recomputed each iteration, matching how `while` re-checks
+    /// its condition on every back edge: an array's `length` is a cheap native
+    /// call, and a range's end is a local load.
+    fn for_in(
+        &mut self,
+        node_id: crate::parser::NodeId,
+        iterable: &Expr,
+        body: &[Stmt],
+        temp_ids: &[crate::parser::NodeId],
+        position: Position,
+    ) -> Result<(), Error> {
+        let (snapshot_slot, cursor_slot) = self.declare_for_temps(temp_ids, position)?;
+        let range = match iterable {
+            Expr::Range(start, end, span, _) => {
+                // end occupies the snapshot slot; the cursor begins one before
+                // the first value, because the increment happens first.
+                self.expression(end)?;
+                self.code.push(Instruction::Store(snapshot_slot));
+                self.expression(start)?;
+                self.code.push(Instruction::Int(1));
+                self.code.push(Instruction::Sub(position));
+                self.code.push(Instruction::Store(cursor_slot));
+                Some(span.position)
+            }
+            other => {
+                self.expression(other)?;
+                self.code.push(Instruction::Store(snapshot_slot));
+                // One below the first index; the head advances before reading.
+                self.code.push(Instruction::Int(-1));
+                self.code.push(Instruction::Store(cursor_slot));
+                None
+            }
+        };
+        // Increment-then-test, so a `continue` that jumps back to the head
+        // still advances the cursor instead of spinning forever. Both bounds are
+        // snapshotted before the loop starts, so the body cannot extend or
+        // shrink the iteration range by reassigning a variable the bound
+        // mentions.
+        let head = self.code.len();
+        self.code.push(Instruction::Load(cursor_slot));
+        self.code.push(Instruction::Int(1));
+        self.code.push(Instruction::Add(position));
+        self.code.push(Instruction::Store(cursor_slot));
+        // The bound lands on the stack before the cursor — for an array the
+        // native call has to consume the snapshot first — and `Gt` treats that
+        // order as `bound > cursor`, which is the loop condition. Swapping the
+        // pushes to use a more natural `<` is not possible without caching the
+        // bound in a third slot.
+        match range {
+            Some(_) => {
+                self.code.push(Instruction::Load(snapshot_slot));
+            }
+            None => {
+                self.code.push(Instruction::Load(snapshot_slot));
+                self.code.push(Instruction::NativeCall(
+                    crate::vm::native::native_id::LENGTH,
+                    1,
+                    0,
+                    position,
+                ));
+            }
+        }
+        self.code.push(Instruction::Load(cursor_slot));
+        self.code.push(Instruction::Gt(position));
+        let exit = self.code.len();
+        self.code
+            .push(Instruction::JumpIfFalse(usize::MAX, position));
+        // `continue` must land back at the condition, and `break` past the
+        // whole loop, so both need the scope state the body's scope produces —
+        // which is why the depth is taken before the scope opens.
+        let scope_depth = self.scope_bindings.len();
+        self.push_scope(position);
+        let slot = self.declare_for_binding(node_id, position)?;
+        // x = <projection>
+        match range {
+            Some(_) => self.code.push(Instruction::Load(cursor_slot)),
+            None => {
+                self.code.push(Instruction::Load(snapshot_slot));
+                self.code.push(Instruction::Load(cursor_slot));
+                self.code.push(Instruction::ArrayGet(position));
+            }
+        }
+        self.code.push(Instruction::Store(slot));
+        self.loops.push(LoopContext {
+            start: head,
+            scope_depth,
+            breaks: Vec::new(),
+        });
+        self.statements(body)?;
+        let breaks = self.loops.pop().unwrap().breaks;
+        self.pop_scope(!terminates(body), position);
+        self.code.push(Instruction::Jump(head));
+        let end = self.code.len();
+        self.code[exit] = Instruction::JumpIfFalse(end, position);
+        for site in breaks {
+            self.code[site] = Instruction::Jump(end);
+        }
+        Ok(())
+    }
+
+    /// Allocates the loop's own two slots from the semantic layer's hidden
+    /// declarations. They live outside the body scope so the cursor survives
+    /// the iteration that declared it.
+    fn declare_for_temps(
+        &mut self,
+        temp_ids: &[crate::parser::NodeId],
+        position: Position,
+    ) -> Result<(usize, usize), Error> {
+        let mut slots = Vec::new();
+        for temp in temp_ids {
+            let binding_id = self.binding_id(*temp, position)?;
+            let info = self
+                .resolved
+                .binding(binding_id)
+                .ok_or_else(|| self.err(position, "for-in temp is unresolved"))
+                .map_err(|err| err.expect("err builds an Error"))?;
+            let ty = info.ty;
+            let slot = self.next_local;
+            if slot == self.local_types.len() {
+                self.local_types.push(ty);
+                self.local_owns.push(false);
+            } else {
+                self.local_types[slot] = ty;
+                self.local_owns[slot] = false;
+            }
+            self.next_local += 1;
+            self.max_local = self.max_local.max(self.next_local);
+            self.scope_bindings.last_mut().unwrap().push(binding_id);
+            slots.push((binding_id, slot));
+        }
+        for (binding_id, slot) in &slots {
+            if self.binding_slots.insert(*binding_id, *slot).is_some() {
+                return self.err(position, "semantic invariant failed: duplicate for-in temp");
+            }
+        }
+        let mut slots = slots.into_iter().map(|(_, slot)| slot);
+        let snapshot = slots.next().unwrap_or(0);
+        let cursor = slots.next().unwrap_or(0);
+        Ok((snapshot, cursor))
+    }
+
+    /// Allocates the loop variable's slot inside the body scope.
+    fn declare_for_binding(
+        &mut self,
+        node_id: crate::parser::NodeId,
+        position: Position,
+    ) -> Result<usize, Error> {
+        let binding_id = self.binding_id(node_id, position)?;
+        let info = self
+            .resolved
+            .binding(binding_id)
+            .ok_or_else(|| self.err(position, "for-in binding is unresolved"))
+            .map_err(|err| err.expect("err builds an Error"))?;
+        let ty = info.ty;
+        let slot = self.next_local;
+        if slot == self.local_types.len() {
+            self.local_types.push(ty);
+            self.local_owns.push(false);
+        } else {
+            self.local_types[slot] = ty;
+            self.local_owns[slot] = false;
+        }
+        self.next_local += 1;
+        self.max_local = self.max_local.max(self.next_local);
+        if self.binding_slots.insert(binding_id, slot).is_some() {
+            return self.err(
+                position,
+                "semantic invariant failed: duplicate for-in binding",
+            );
+        }
+        self.scope_bindings.last_mut().unwrap().push(binding_id);
+        Ok(slot)
     }
 }

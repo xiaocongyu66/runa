@@ -1,6 +1,6 @@
 use super::{
-    BindingName, Expr, ImportName, MatchArm, MatchPattern, MutationSegment, Parser, RecordDecl,
-    Stmt, span_of,
+    BindingName, Expr, ImplItem, ImportName, MatchArm, MatchPattern, MutationSegment, Parser,
+    RecordDecl, Stmt, TraitMethodSig, TypeName, span_of,
 };
 use crate::{
     Error,
@@ -41,9 +41,36 @@ impl Parser {
                 self.expression_statement(token)
             }
             Kind::Fn => self.function(),
+            Kind::Trait => self.trait_decl(),
+            Kind::Impl => self.impl_decl(),
             Kind::Return => {
                 self.bump();
                 Ok(Stmt::Return(self.expression()?, span_of(&token)))
+            }
+            Kind::For => {
+                self.bump();
+                let binding = self.binding_name(false)?;
+                if !matches!(self.current().kind, Kind::Ident(ref name) if name == "in") {
+                    return self.error("expected `in` after for binding");
+                }
+                self.bump();
+                let node_id = self.node_id();
+                // Two slots hold the loop across iterations: the bound and the
+                // cursor. Both shapes use the same two, so the count is fixed.
+                let temp_ids: Vec<_> = (0..2).map(|_| self.node_id()).collect();
+                let iterable = self.expression()?;
+                if !self.eat(&Kind::LeftBrace) {
+                    return self.error("expected `{` after for iterable");
+                }
+                let body = self.block()?;
+                Ok(Stmt::For {
+                    binding,
+                    iterable,
+                    body,
+                    span: span_of(&token),
+                    node_id,
+                    temp_ids,
+                })
             }
             Kind::Let | Kind::Var => {
                 let mutable = matches!(self.bump().kind, Kind::Var);
@@ -593,6 +620,194 @@ impl Parser {
                 position: start.position,
             },
         })
+    }
+
+    fn trait_decl(&mut self) -> Result<Stmt, Error> {
+        let start = self.bump();
+        let name_token = self.bump();
+        let (name, name_span) = match name_token.kind.clone() {
+            Kind::Ident(n) => (n, span_of(&name_token)),
+            _ => return self.error("expected trait name"),
+        };
+        if !self.eat(&Kind::LeftBrace) {
+            return self.error("expected `{` after trait name");
+        }
+        let mut methods = Vec::new();
+        self.separators();
+        while !matches!(self.current().kind, Kind::RightBrace | Kind::Eof) {
+            if !self.eat(&Kind::Fn) {
+                return self.error("expected `fn` in trait method list");
+            }
+            let method_token = self.bump();
+            let method_span = span_of(&method_token);
+            let method = match method_token.kind.clone() {
+                Kind::Ident(n) => (n, method_span),
+                _ => return self.error("expected trait method name"),
+            };
+            if !self.eat(&Kind::LeftParen) {
+                return self.error("expected `(` after trait method name");
+            }
+            let mut params = Vec::new();
+            if !matches!(self.current().kind, Kind::RightParen) {
+                loop {
+                    self.binding_name(true)?;
+                    if !self.eat(&Kind::Colon) {
+                        return self.error("expected `:` after parameter name");
+                    }
+                    params.push(self.type_name()?);
+                    if !self.eat(&Kind::Comma) {
+                        break;
+                    }
+                }
+            }
+            if !self.eat(&Kind::RightParen) {
+                return self.error("expected `)` after trait method parameters");
+            }
+            if !self.eat(&Kind::Arrow) {
+                return self.error("expected `->` after trait method parameters");
+            }
+            let result = self.type_name()?;
+            methods.push(TraitMethodSig {
+                name: method.0,
+                name_span: method.1,
+                params,
+                result,
+            });
+            self.separators();
+        }
+        if !self.eat(&Kind::RightBrace) {
+            return self.error("expected `}` after trait methods");
+        }
+        let end = &self.tokens[self.at - 1];
+        Ok(Stmt::Trait {
+            name,
+            name_span,
+            methods,
+            span: crate::Span {
+                start: start.start,
+                end: end.end,
+                position: start.position,
+            },
+        })
+    }
+
+    fn impl_decl(&mut self) -> Result<Stmt, Error> {
+        let start = self.bump();
+        let trait_token = self.bump();
+        let (trait_name, trait_span) = match trait_token.kind.clone() {
+            Kind::Ident(n) => (n, span_of(&trait_token)),
+            _ => return self.error("expected trait name after `impl`"),
+        };
+        if !matches!(self.current().kind, Kind::For) {
+            return self.error("expected `for` after impl trait name");
+        }
+        self.bump();
+        let type_token = self.bump();
+        let type_span = span_of(&type_token);
+        let type_name = match type_token.kind.clone() {
+            Kind::Ident(n) => TypeName::Named(n),
+            Kind::LeftBracket => self.impl_array_type()?,
+            Kind::Number(_) => TypeName::Int,
+            Kind::True => TypeName::Bool,
+            Kind::False => TypeName::Bool,
+            Kind::String(_) => TypeName::String,
+            _ => return self.error("expected type name after `for`"),
+        };
+        if !self.eat(&Kind::LeftBrace) {
+            return self.error("expected `{` after impl type name");
+        }
+        let mut items = Vec::new();
+        self.separators();
+        while !matches!(self.current().kind, Kind::RightBrace | Kind::Eof) {
+            let item_token = self.bump();
+            let item_start = item_token.start;
+            match item_token.kind.clone() {
+                Kind::Fn => {
+                    let function = self.function()?;
+                    let Stmt::Function {
+                        name,
+                        name_span,
+                        function_id,
+                        params,
+                        return_type,
+                        return_own,
+                        body,
+                        span,
+                    } = function
+                    else {
+                        unreachable!("function parses into Stmt::Function");
+                    };
+                    let _ = return_own;
+                    items.push(ImplItem::Method {
+                        name,
+                        name_span,
+                        function_id,
+                        params,
+                        return_type,
+                        body,
+                        span,
+                    });
+                }
+                _ => {
+                    // Only `type` items remain, and that is already a keyword.
+                    let item = match item_token.kind {
+                        Kind::Ident(ref word) if word == "type" => {
+                            let name_token = self.bump();
+                            let (name, name_span) = match name_token.kind.clone() {
+                                Kind::Ident(n) => (n, span_of(&name_token)),
+                                _ => {
+                                    return self.error("expected associated type name");
+                                }
+                            };
+                            if !self.eat(&Kind::Equal) {
+                                return self.error("expected `=` in associated type binding");
+                            }
+                            let ty = self.type_name()?;
+                            let span = crate::Span {
+                                start: item_start,
+                                end: self.tokens[self.at - 1].end,
+                                position: item_token.position,
+                            };
+                            ImplItem::AssociatedType {
+                                name,
+                                name_span,
+                                ty,
+                                span,
+                            }
+                        }
+                        _ => return self.error("expected `fn` or `type` in impl block"),
+                    };
+                    items.push(item);
+                }
+            }
+            self.separators();
+        }
+        if !self.eat(&Kind::RightBrace) {
+            return self.error("expected `}` after impl block");
+        }
+        let end = &self.tokens[self.at - 1];
+        Ok(Stmt::Impl {
+            trait_name,
+            trait_span,
+            type_name,
+            type_span,
+            items,
+            span: crate::Span {
+                start: start.start,
+                end: end.end,
+                position: start.position,
+            },
+        })
+    }
+
+    fn impl_array_type(&mut self) -> Result<TypeName, Error> {
+        // The `[` was consumed by the caller; annotations only spell array types
+        // as `[T]`, so this mirrors how `type_name` reads them.
+        let element = self.type_name()?;
+        if !self.eat(&Kind::RightBracket) {
+            return self.error("expected `]` after impl array element type");
+        }
+        Ok(TypeName::Array(Box::new(element)))
     }
 
     fn record_decl(&mut self) -> Result<Stmt, Error> {

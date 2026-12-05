@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     Position,
-    parser::{Expr, MatchPattern, MutationSegment, NodeId, Stmt, TypeName},
+    parser::{Expr, ImplItem, MatchPattern, MutationSegment, NodeId, Stmt, TypeName},
 };
 
 pub(super) fn shift_spans(statement: &mut Stmt, byte_offset: usize, lines: usize) {
@@ -82,6 +82,18 @@ pub(super) fn shift_spans(statement: &mut Stmt, byte_offset: usize, lines: usize
                 shift_spans(child, byte_offset, lines);
             }
         }
+        Stmt::For {
+            iterable,
+            body,
+            span,
+            ..
+        } => {
+            shift_span(span, byte_offset, lines);
+            shift_expr_spans(iterable, byte_offset, lines);
+            for child in body {
+                shift_spans(child, byte_offset, lines);
+            }
+        }
         Stmt::Match { value, arms, span } => {
             shift_span(span, byte_offset, lines);
             shift_expr_spans(value, byte_offset, lines);
@@ -110,6 +122,44 @@ pub(super) fn shift_spans(statement: &mut Stmt, byte_offset: usize, lines: usize
             shift_span(&mut decl.span, byte_offset, lines);
             for (_, field_span, _) in &mut decl.fields {
                 shift_span(field_span, byte_offset, lines);
+            }
+        }
+        Stmt::Trait {
+            name_span,
+            methods,
+            span,
+            ..
+        } => {
+            shift_span(name_span, byte_offset, lines);
+            shift_span(span, byte_offset, lines);
+            for method in methods {
+                shift_span(&mut method.name_span, byte_offset, lines);
+            }
+        }
+        Stmt::Impl {
+            type_span,
+            trait_span,
+            items,
+            span,
+            ..
+        } => {
+            shift_span(trait_span, byte_offset, lines);
+            shift_span(type_span, byte_offset, lines);
+            shift_span(span, byte_offset, lines);
+            for item in items {
+                match item {
+                    ImplItem::AssociatedType {
+                        name_span, span, ..
+                    } => {
+                        shift_span(name_span, byte_offset, lines);
+                        shift_span(span, byte_offset, lines);
+                    }
+                    ImplItem::Method { body, .. } => {
+                        for child in body {
+                            shift_spans(child, byte_offset, lines);
+                        }
+                    }
+                }
             }
         }
         Stmt::Mutate {
@@ -159,6 +209,11 @@ fn shift_expr_spans(expr: &mut Expr, byte_offset: usize, lines: usize) {
             shift_span(span, byte_offset, lines);
             shift_expr_spans(left, byte_offset, lines);
             shift_expr_spans(right, byte_offset, lines);
+        }
+        Expr::Range(start, end, span, _) => {
+            shift_span(span, byte_offset, lines);
+            shift_expr_spans(start, byte_offset, lines);
+            shift_expr_spans(end, byte_offset, lines);
         }
         Expr::Call(_, args, span, _) | Expr::Array(args, span, _) => {
             shift_span(span, byte_offset, lines);
@@ -355,6 +410,38 @@ impl Rewriter<'_> {
                 self.expr(condition);
                 self.block(body);
             }
+            Stmt::For { iterable, body, .. } => {
+                self.expr(iterable);
+                self.push_scope();
+                self.block(body);
+                self.pop_scope();
+            }
+            Stmt::Trait { .. } => {}
+            Stmt::Impl { items, .. } => {
+                for item in items {
+                    match item {
+                        ImplItem::AssociatedType { .. } => {}
+                        ImplItem::Method {
+                            function_id,
+                            params,
+                            return_type,
+                            body,
+                            ..
+                        } => {
+                            rewrite_id(function_id, self.next_node);
+                            self.push_scope();
+                            for (binding_name, parameter_type, _, id) in params {
+                                rewrite_id(id, self.next_node);
+                                rewrite_type_name(parameter_type, self.prefix);
+                                self.declare(binding_name.name.clone());
+                            }
+                            let _ = return_type;
+                            self.block(body);
+                            self.pop_scope();
+                        }
+                    }
+                }
+            }
             Stmt::Match { value, arms, .. } => {
                 self.expr(value);
                 for arm in arms {
@@ -387,6 +474,11 @@ impl Rewriter<'_> {
 
     fn expr(&mut self, expr: &mut Expr) {
         match expr {
+            Expr::Range(start, end, _, id) => {
+                rewrite_id(id, self.next_node);
+                self.expr(start);
+                self.expr(end);
+            }
             Expr::Call(name, args, _, id) => {
                 if !self.is_local(name) {
                     *name = self.function_name(name);

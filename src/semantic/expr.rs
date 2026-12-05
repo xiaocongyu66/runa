@@ -24,6 +24,7 @@ pub(super) fn span(e: &Expr) -> Span {
         | Expr::Record { span: s, .. }
         | Expr::Field(_, _, s, _)
         | Expr::Index(_, _, s, _)
+        | Expr::Range(_, _, s, _)
         | Expr::MethodCall { span: s, .. }
         | Expr::Try(_, s, _) => *s,
         Expr::Closure { params, body, .. } => closure_span(params, body),
@@ -646,6 +647,24 @@ pub(super) fn expression_with_ownership(
                 super::closure::check_closure(params, return_type, body, *node_id, r, sc, fs)?;
             owned = is_owned;
             value_type
+        }
+        Expr::Range(start, end, s, _) => {
+            let start_type = expression(start, r, sc, fs, Some(TypeId(0)), ret)?;
+            if start_type != TypeId(0) {
+                return Err(error(ErrorKind::Type, *s, "range bounds must be Int"));
+            }
+            let end_type = expression(end, r, sc, fs, Some(TypeId(0)), ret)?;
+            if end_type != TypeId(0) {
+                return Err(error(ErrorKind::Type, *s, "range bounds must be Int"));
+            }
+            // A range is not a value: it exists only as the iterable of a
+            // `for`, where the semantic layer lowers it. Reaching it here means
+            // it escaped that position.
+            return Err(error(
+                ErrorKind::Type,
+                *s,
+                "a range is only valid as a for-in iterable",
+            ));
         }
         Expr::Try(inner, s, _) => {
             let operand = expression(inner, r, sc, fs, None, ret)?;

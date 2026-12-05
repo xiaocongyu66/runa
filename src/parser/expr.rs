@@ -3,7 +3,22 @@ use crate::{Error, lexer::Kind};
 
 impl Parser {
     pub(super) fn expression(&mut self) -> Result<Expr, Error> {
-        self.or()
+        // `..` is looser than every binary operator, which matches how it is
+        // only ever consumed by `for`: the bounds are plain expressions and the
+        // range itself never appears inside a larger expression.
+        let mut expression = self.or()?;
+        while self.eat(&Kind::DotDot) {
+            let start = self.tokens[self.at - 1].clone();
+            let end_expr = self.or()?;
+            let span = crate::Span {
+                start: start.start,
+                end: self.tokens[self.at - 1].end,
+                position: start.position,
+            };
+            let node_id = self.node_id();
+            expression = Expr::Range(Box::new(expression), Box::new(end_expr), span, node_id);
+        }
+        Ok(expression)
     }
 
     fn or(&mut self) -> Result<Expr, Error> {

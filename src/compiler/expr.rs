@@ -359,6 +359,13 @@ impl Compiler {
                         .push(Instruction::RecordGet(record_id, field, span.position));
                 }
             }
+            Expr::Range(_, _, span, _) => {
+                return Err(Error::at_span(
+                    crate::ErrorKind::Compile,
+                    *span,
+                    "semantic invariant failed: a range is only valid as a for-in iterable",
+                ));
+            }
             Expr::Index(base, index, span, _) => {
                 let base_id = crate::semantic::expression_node_id(base);
                 let owned_base = base_id.is_some_and(|id| self.resolved.own_exprs.contains(&id));

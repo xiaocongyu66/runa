@@ -38,6 +38,7 @@ pub enum Expr {
     },
     Field(Box<Expr>, String, crate::Span, NodeId),
     Index(Box<Expr>, Box<Expr>, crate::Span, NodeId),
+    Range(Box<Expr>, Box<Expr>, crate::Span, NodeId),
     MethodCall {
         receiver: Box<Expr>,
         method: String,
@@ -86,6 +87,38 @@ pub enum MatchPattern {
         node_id: NodeId,
     },
     None {
+        span: crate::Span,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct TraitMethodSig {
+    /// Declared with the implicit `self` receiver left out, matching how the
+    /// existing method calls pass the receiver as the first operand.
+    pub name: String,
+    pub name_span: crate::Span,
+    pub params: Vec<TypeName>,
+    pub result: TypeName,
+}
+
+/// One member of an `impl` block: either an associated type binding or a
+/// method. Order is preserved because a trait may reference `Self::Item`
+/// before the body that binds it is type-checked.
+#[derive(Clone, Debug)]
+pub enum ImplItem {
+    AssociatedType {
+        name: String,
+        name_span: crate::Span,
+        ty: TypeName,
+        span: crate::Span,
+    },
+    Method {
+        name: String,
+        name_span: crate::Span,
+        function_id: NodeId,
+        params: Vec<(BindingName, TypeName, crate::Span, NodeId)>,
+        return_type: TypeName,
+        body: Vec<Stmt>,
         span: crate::Span,
     },
 }
@@ -183,6 +216,33 @@ pub enum Stmt {
     Continue(Position),
     Block(Vec<Stmt>),
     TypeDecl(RecordDecl),
+    For {
+        binding: BindingName,
+        iterable: Expr,
+        body: Vec<Stmt>,
+        span: crate::Span,
+        /// Identity of the binding `binding` declares, looked up the same way a
+        /// `let` binding is.
+        node_id: NodeId,
+        /// Identities of the loop's own storage: the iterable snapshot and the
+        /// counter. The semantic layer declares a hidden binding for each so
+        /// the compiler can allocate slots the scope teardown will release.
+        temp_ids: Vec<NodeId>,
+    },
+    Trait {
+        name: String,
+        name_span: crate::Span,
+        methods: Vec<TraitMethodSig>,
+        span: crate::Span,
+    },
+    Impl {
+        trait_name: String,
+        trait_span: crate::Span,
+        type_name: crate::parser::TypeName,
+        type_span: crate::Span,
+        items: Vec<ImplItem>,
+        span: crate::Span,
+    },
     Function {
         name: String,
         name_span: crate::Span,

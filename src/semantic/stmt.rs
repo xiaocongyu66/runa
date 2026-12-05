@@ -23,6 +23,7 @@ pub(super) fn stmt_span(statement: &Stmt) -> Span {
         | Stmt::Match { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Return(_, span) => *span,
+        Stmt::For { span, .. } | Stmt::Trait { span, .. } | Stmt::Impl { span, .. } => *span,
         Stmt::Block(_) | Stmt::TypeDecl(_) => Span {
             start: 0,
             end: 0,
@@ -249,6 +250,114 @@ pub(super) fn statements(
                 if actual != expected.ty {
                     return Err(error(ErrorKind::Type, *s, "return value type mismatch"));
                 }
+            }
+            Stmt::Trait { .. } => {
+                // Handled before statements run, in `check`: a trait only
+                // constrains what impls must provide, so it generates no code
+                // and introduces no binding.
+            }
+            Stmt::Impl { .. } => {
+                // Also handled in `check`, which compiles each method as its own
+                // function and registers it in the impl table.
+            }
+            Stmt::For {
+                binding,
+                iterable,
+                body,
+                node_id,
+                temp_ids,
+                span: for_span,
+                ..
+            } => {
+                // Two shapes are legal iterables for now: an array iterates its
+                // elements, and a range literal counts from its start. A user
+                // type implementing the iteration protocol comes later.
+                // One shape check decides everything: an array iterates its
+                // elements, a range counts its own numbers. A user type
+                // implementing an iteration protocol comes later.
+                let (element, iterable_type) =
+                    if let Expr::Range(start, end, range_span, _) = iterable {
+                        for bound in [start, end] {
+                            if expression(bound, r, sc, fs, Some(TypeId(0)), ret)? != TypeId(0) {
+                                return Err(error(
+                                    ErrorKind::Type,
+                                    *range_span,
+                                    "range bounds must be Int",
+                                ));
+                            }
+                        }
+                        // The iterable itself is not a value, so its slot holds
+                        // the end bound directly and the cursor starts at the
+                        // range's start.
+                        (TypeId(0), TypeId(0))
+                    } else {
+                        let iterable_type = expression(iterable, r, sc, fs, None, ret)?;
+                        match r.type_table.get(iterable_type.0 as usize) {
+                            Some(TypeDesc::Array(element)) => (*element, iterable_type),
+                            Some(desc) => {
+                                return Err(error(
+                                    ErrorKind::Type,
+                                    *for_span,
+                                    format!("for-in requires an array or range, not {desc:?}"),
+                                ));
+                            }
+                            None => {
+                                return Err(error(
+                                    ErrorKind::Type,
+                                    *for_span,
+                                    "for-in requires an array or range",
+                                ));
+                            }
+                        }
+                    };
+                // The iterable snapshot and the cursor. Declaring both as hidden
+                // bindings is what lets the compiler's scope teardown count and
+                // release them alongside the loop variable.
+                let temp_types = [iterable_type, TypeId(0)];
+                for temp in temp_ids.iter().zip(temp_types) {
+                    let (temp, ty) = temp;
+                    let bid = BindingId(r.bindings.len());
+                    r.bindings.push(BindingInfo {
+                        mutable: true,
+                        function: fnid,
+                        ty,
+                        own: false,
+                    });
+                    r.declarations.insert(*temp, bid);
+                }
+                let name = binding.name.clone();
+                if sc.last().unwrap().contains_key(&name) {
+                    return Err(error(
+                        ErrorKind::Name,
+                        *for_span,
+                        format!("`{name}` is already defined in this scope"),
+                    ));
+                }
+                let bid = BindingId(r.bindings.len());
+                r.bindings.push(BindingInfo {
+                    mutable: false,
+                    function: fnid,
+                    ty: element,
+                    own: false,
+                });
+                r.declarations.insert(*node_id, bid);
+                let before = sc.clone();
+                let mut body_state = before.clone();
+                body_state.push(HashMap::new());
+                body_state.last_mut().unwrap().insert(
+                    name,
+                    Binding {
+                        id: bid,
+                        ty: element,
+                        mutable: false,
+                        moved: false,
+                        dropped: false,
+                        own: false,
+                    },
+                );
+                statements(body, r, &mut body_state, fs, ret, loops + 1, fnid)?;
+                body_state.pop();
+                merge_states(sc, &[before, body_state]);
             }
             Stmt::While(e, b, _) => {
                 if expression(e, r, sc, fs, Some(TypeId(1)), ret)? != TypeId(1) {

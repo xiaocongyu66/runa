@@ -68,6 +68,78 @@ fn integer_boolean_string_and_precedence() {
 }
 
 #[test]
+fn for_in_iterates_arrays_and_projects_the_binding() {
+    assert_eq!(
+        execute("for x in [1, 2, 3] { print(x) }").unwrap(),
+        "1\n2\n3\n"
+    );
+    // The bound is the snapshot taken before the body runs, so the loop is
+    // unaffected by anything the body does to a later element.
+    assert_eq!(
+        execute("for x in [\"a\", \"b\"] { print(x + \"!\") }").unwrap(),
+        "a!\nb!\n"
+    );
+    // Nested loops each keep their own cursor.
+    assert_eq!(
+        execute("for x in [1, 2] { for y in [10, 20] { print(x * 10 + y) } }").unwrap(),
+        "20\n30\n30\n40\n"
+    );
+    assert_eq!(
+        execute("var total = 0\nfor x in [1, 2, 3, 4] { total = total + x }\nprint(total)")
+            .unwrap(),
+        "10\n"
+    );
+}
+
+#[test]
+fn for_in_supports_break_and_continue_that_advance() {
+    // `continue` must not skip the cursor's increment, or the loop never ends.
+    assert_eq!(
+        execute("for x in [1, 2, 3, 4] { if x == 2 { continue }\nprint(x) }").unwrap(),
+        "1\n3\n4\n"
+    );
+    assert_eq!(
+        execute("for x in [1, 2, 3] { if x == 3 { break }\nprint(x) }").unwrap(),
+        "1\n2\n"
+    );
+}
+
+#[test]
+fn for_in_iterates_ranges_half_open() {
+    assert_eq!(execute("for x in 0..3 { print(x) }").unwrap(), "0\n1\n2\n");
+    // Half-open: the end is excluded, and an empty or reversed range simply
+    // runs zero times rather than erroring.
+    assert_eq!(
+        execute("for x in 3..3 { print(x) }\nprint(\"none\")").unwrap(),
+        "none\n"
+    );
+    assert_eq!(
+        execute("for i in 2..5 { print(i * i) }").unwrap(),
+        "4\n9\n16\n"
+    );
+    // The end is snapshotted before the loop, so shrinking `n` from the body
+    // cannot stop the iteration early.
+    assert_eq!(
+        execute("var n = 4\nfor x in 0..n { if x == 1 { n = 1 }\nprint(x) }").unwrap(),
+        "0\n1\n2\n3\n"
+    );
+}
+
+#[test]
+fn for_in_rejects_iterating_a_non_iterable() {
+    for (source, message) in [
+        ("for x in 1 { print(x) }", "requires an array or range"),
+        (
+            "for x in \"abc\" { print(x) }",
+            "requires an array or range",
+        ),
+    ] {
+        let error = compile(source).unwrap_err();
+        assert!(error.message.contains(message), "{source}: {error}");
+    }
+}
+
+#[test]
 fn conditionals_and_short_circuit() {
     let source = "if false { print(0) } else { print(7) }\nprint(false && (1 / 0 == 0))\nprint(true || (1 / 0 == 0))";
     assert_eq!(execute(source).unwrap(), "7\nfalse\ntrue\n");
