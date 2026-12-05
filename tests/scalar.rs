@@ -404,3 +404,29 @@ fn short_circuit_budget_error_uses_operator_position() {
         }
     );
 }
+
+#[test]
+fn string_concatenation_via_operator_and_native() {
+    // `+` on strings and `concat` are the same operation: one is syntax, the
+    // other the underlying native, and neither may widen to other types.
+    assert_eq!(execute("print(\"a\" + \"b\")").unwrap(), "ab\n");
+    assert_eq!(execute("print(concat(\"a\", \"b\"))").unwrap(), "ab\n");
+    assert_eq!(
+        execute("let greeting = \"runa\"\nprint(greeting + \"!\")").unwrap(),
+        "runa!\n"
+    );
+    assert_eq!(execute("print(\"n=\" + toString(4))").unwrap(), "n=4\n");
+}
+
+#[test]
+fn string_concatenation_rejects_mixed_operands() {
+    for (source, message) in [
+        ("print(\"a\" + 1)", "invalid binary operands"),
+        ("print(1 + \"a\")", "invalid binary operands"),
+        ("print(\"a\" + true)", "invalid binary operands"),
+        ("print(concat(\"a\", 1))", "type mismatch"),
+    ] {
+        let error = compile(source).unwrap_err();
+        assert!(error.message.contains(message), "{source}: {error}");
+    }
+}

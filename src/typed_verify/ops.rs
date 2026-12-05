@@ -708,10 +708,22 @@ pub(super) fn step(
             }
             push(state, bool_ty);
         }
-        TypedOp::Add | TypedOp::Sub | TypedOp::Mul | TypedOp::Div | TypedOp::Mod => {
+        TypedOp::Sub | TypedOp::Mul | TypedOp::Div | TypedOp::Mod => {
             pop(state, int)?;
             pop(state, int)?;
             push(state, int);
+        }
+        TypedOp::Add => {
+            // `+` on integers folds into three-address adds the VM runs without
+            // allocating; on strings it is a concatenation that interns a new
+            // string. Both are valid, and nothing else is.
+            let rhs = pop_unowned(state)?;
+            let lhs = pop_unowned(state)?;
+            if lhs.ty == rhs.ty && (lhs.ty == int || lhs.ty == TypeId(2)) {
+                push(state, lhs.ty);
+            } else {
+                return Err(invalid("`+` requires two Int or two Str operands"));
+            }
         }
         TypedOp::Eq | TypedOp::Ne => {
             let rhs = pop_unowned(state)?;

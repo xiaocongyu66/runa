@@ -398,13 +398,13 @@ pub(super) fn run_impl<W: Write>(
             Instruction::AddLocalsTo(dst, a, b, _) => {
                 let a = locals[base + a];
                 let b = locals[base + b];
-                let value = add_values(a, b, position)?;
+                let value = add_values(a, b, &mut strings, position)?;
                 locals[base + dst] = value;
             }
             Instruction::AddLocalImmediateTo(dst, src, immediate, _) => {
                 let a = locals[base + src];
                 let b = Value::Int(immediate);
-                let value = add_values(a, b, position)?;
+                let value = add_values(a, b, &mut strings, position)?;
                 locals[base + dst] = value;
             }
             Instruction::NativeCall(native_id, argc, type_id, _) => {
@@ -937,10 +937,7 @@ pub(super) fn run_impl<W: Write>(
                     Instruction::Ne(_) => {
                         Value::Bool(!values_equal(a, b, &strings, &arena, program, position)?)
                     }
-                    Instruction::Add(_) if matches!((&a, &b), (Value::Str(_), Value::Str(_))) => {
-                        return Err(err(position, "string concatenation is not supported yet"));
-                    }
-                    Instruction::Add(_) => add_values(a, b, position)?,
+                    Instruction::Add(_) => add_values(a, b, &mut strings, position)?,
                     Instruction::Sub(_) => {
                         Value::Int(int_bin(a, b, position, |x, y| x.checked_sub(y))?)
                     }

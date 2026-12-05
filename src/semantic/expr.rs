@@ -698,6 +698,9 @@ pub(super) fn expression_with_ownership(
                 Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod if x == TypeId(0) && y == x => {
                     TypeId(0)
                 }
+                // Concatenation is a runtime call out to the string pool, so it
+                // costs the same as `concat` and is not a fused Int add.
+                Op::Add if x == TypeId(2) && y == x => TypeId(2),
                 Op::Lt | Op::Le | Op::Gt | Op::Ge if x == TypeId(0) && y == x => TypeId(1),
                 Op::And | Op::Or if x == TypeId(1) && y == x => TypeId(1),
                 Op::Eq | Op::Ne if x == y => {

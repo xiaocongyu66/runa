@@ -1,4 +1,4 @@
-use super::super::value::{Value, err, resource_err};
+use super::super::value::{StringPool, Value, err, resource_err, string_text};
 use crate::{Error, Position};
 
 pub(super) fn check_value_slot(
@@ -52,9 +52,26 @@ pub(super) fn int_pair(a: Value, b: Value, p: Position) -> Result<(i64, i64), Er
     }
 }
 
-pub(super) fn add_values(a: Value, b: Value, p: Position) -> Result<Value, Error> {
+pub(super) fn add_values(
+    a: Value,
+    b: Value,
+    strings: &mut StringPool<'_>,
+    p: Position,
+) -> Result<Value, Error> {
     match (a, b) {
-        (Value::Str(_), Value::Str(_)) => Err(err(p, "string concatenation is not supported yet")),
+        (Value::Str(_), Value::Str(_)) => {
+            let left = string_text(a, strings, p)?.into_owned();
+            let right = string_text(b, strings, p)?.into_owned();
+            let mut joined = String::with_capacity(
+                left.len()
+                    .checked_add(right.len())
+                    .ok_or_else(|| resource_err(p, "string concatenation length overflow"))?,
+            );
+            joined.push_str(&left);
+            joined.push_str(&right);
+            let index = strings.push(joined, p)?;
+            Ok(Value::Str(index))
+        }
         (Value::Int(a), Value::Int(b)) => Ok(Value::Int(
             a.checked_add(b).ok_or_else(|| err(p, "integer overflow"))?,
         )),
