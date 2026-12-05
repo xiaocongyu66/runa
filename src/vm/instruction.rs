@@ -35,10 +35,7 @@ pub enum Instruction<P = Position> {
     ArrayGet(P),
     RecordGet(usize, usize, P),
     DeepEq(P),
-    NativeLength(P),
-    NativeSlice(usize, P),
-    NativeJoin(P),
-    NativeSplit(usize, P),
+    NativeCall(usize, usize, usize, P),
     Mutate(usize, usize, u64, usize, P),
     MutatePath(usize, usize, usize, usize, P),
     Dup,
@@ -114,10 +111,9 @@ pub(crate) fn split_instruction(instruction: Instruction<Position>) -> (Instruct
             (Instruction::RecordGet(record_id, field, ()), p)
         }
         Instruction::DeepEq(p) => (Instruction::DeepEq(()), p),
-        Instruction::NativeLength(p) => (Instruction::NativeLength(()), p),
-        Instruction::NativeSlice(type_id, p) => (Instruction::NativeSlice(type_id, ()), p),
-        Instruction::NativeJoin(p) => (Instruction::NativeJoin(()), p),
-        Instruction::NativeSplit(type_id, p) => (Instruction::NativeSplit(type_id, ()), p),
+        Instruction::NativeCall(native_id, argc, type_id, p) => {
+            (Instruction::NativeCall(native_id, argc, type_id, ()), p)
+        }
         Instruction::Mutate(slot, indices, path, path_len, p) => {
             (Instruction::Mutate(slot, indices, path, path_len, ()), p)
         }
@@ -217,10 +213,9 @@ pub(crate) fn attach_position(
             Instruction::RecordGet(record_id, field, position)
         }
         Instruction::DeepEq(()) => Instruction::DeepEq(position),
-        Instruction::NativeLength(()) => Instruction::NativeLength(position),
-        Instruction::NativeSlice(type_id, ()) => Instruction::NativeSlice(type_id, position),
-        Instruction::NativeJoin(()) => Instruction::NativeJoin(position),
-        Instruction::NativeSplit(type_id, ()) => Instruction::NativeSplit(type_id, position),
+        Instruction::NativeCall(native_id, argc, type_id, ()) => {
+            Instruction::NativeCall(native_id, argc, type_id, position)
+        }
         Instruction::Mutate(slot, indices, path, path_len, ()) => {
             Instruction::Mutate(slot, indices, path, path_len, position)
         }

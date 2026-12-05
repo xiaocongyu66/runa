@@ -55,7 +55,8 @@ fn file_modules_link_own_functions_and_roundtrip_v8() {
 
     let program = runa::compile_file(&root).unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(&bytes[4..6], &[8, 0]);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     let mut output = Vec::new();
     run(&decoded, &mut output, 1_000).unwrap();
@@ -213,7 +214,8 @@ fn file_modules_link_function_values_and_closure_factories() {
 
     let program = runa::compile_file(&root).unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(&bytes[4..6], &[8, 0]);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     let mut output = Vec::new();
     runa::run(&decoded, &mut output, 10_000).unwrap();

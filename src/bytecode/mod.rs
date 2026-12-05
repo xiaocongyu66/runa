@@ -1,6 +1,6 @@
 use crate::{
     Error, FunctionInfo, Program,
-    vm::{Instruction, attach_position, split_instruction},
+    vm::{attach_position, split_instruction},
 };
 
 mod format;
@@ -10,20 +10,57 @@ mod metadata;
 mod tests;
 mod type_graph;
 
-use format::{Decoder, check_bytecode_size, format_error, put_usize, reserve_item, reserve_items};
+use format::{
+    Decoder, check_bytecode_size, format_error, format_error_owned, put_usize, reserve_item,
+    reserve_items,
+};
 use instruction::{put_instruction, read_instruction};
 use metadata::{decode_type_metadata, encode_type_metadata, read_type_id};
 pub(crate) use type_graph::validate_type_graph;
 
 const MAGIC: &[u8; 4] = b"RUAC";
-pub(crate) const V1: u16 = 1;
-pub(crate) const V2: u16 = 2;
-pub(crate) const V3: u16 = 3;
-pub(crate) const V4: u16 = 4;
-pub(crate) const V5: u16 = 5;
-pub(crate) const V6: u16 = 6;
-pub(crate) const V7: u16 = 7;
-pub(crate) const V8: u16 = 8;
+
+/// The on-disk format generation. This only changes on an incompatible rewrite
+/// of the serialization layout (for example switching from a stack machine to a
+/// register machine), never to signal a new capability.
+pub(crate) const FORMAT_MAJOR: u8 = 1;
+const FORMAT_MAJOR_BYTES: usize = 1;
+const FEATURE_BYTES: usize = 8;
+
+/// A payload capability. Adding one is a compatible change: existing files keep
+/// their features and a reader only rejects a file whose features it does not
+/// understand. There is deliberately no version number to bump.
+pub(crate) mod features {
+    /// Natives are reached through one `NativeCall(fn_id, argc)` instruction.
+    pub const NATIVE_CALL: u64 = 1 << 0;
+
+    /// Every feature this implementation can read and execute.
+    pub const SUPPORTED: u64 = NATIVE_CALL;
+}
+
+/// Names for the bits a reader may not understand, so a rejection can say which
+/// capability is missing instead of reporting an opaque set of bits.
+///
+/// The mask decides rejection; this table only supplies the label. A bit with no
+/// label still rejects, described numerically, so adding a capability without a
+/// name cannot silently make an unreadable file readable.
+const FEATURE_NAMES: &[(u64, &str)] = &[(features::NATIVE_CALL, "native call")];
+
+fn unsupported_features(features: u64) -> Vec<String> {
+    let unknown = features & !features::SUPPORTED;
+    let mut named = FEATURE_NAMES
+        .iter()
+        .filter(|(bit, _)| unknown & bit != 0)
+        .map(|(_, name)| (*name).to_owned())
+        .collect::<Vec<_>>();
+    let labelled = FEATURE_NAMES.iter().fold(0u64, |mask, (bit, _)| mask | bit);
+    let unnamed = unknown & !labelled;
+    if unnamed != 0 {
+        named.push(format!("bitmask {unnamed:#x}"));
+    }
+    named
+}
+
 const MAX_ITEMS: usize = 1_000_000;
 const MAX_POSITION_COMPONENT: usize = 1_000_000;
 const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
@@ -39,104 +76,13 @@ pub(crate) fn encode(program: &Program) -> Result<Vec<u8>, Error> {
     }
     let mut output = Vec::new();
     output.extend_from_slice(MAGIC);
-    let version = program.version;
-    if version == V1
-        && (!program.records.is_empty()
-            || program.types.len() != 3
-            || program.types.iter().any(|ty| {
-                !matches!(
-                    ty,
-                    crate::semantic::TypeDesc::Int
-                        | crate::semantic::TypeDesc::Bool
-                        | crate::semantic::TypeDesc::String
-                )
-            }))
-    {
-        return Err(format_error(
-            "V1 bytecode cannot contain aggregate type metadata",
-        ));
-    }
-    if !matches!(version, V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8) {
-        return Err(format_error("unsupported bytecode version"));
-    }
-    if !matches!(version, V7 | V8)
-        && program
-            .types
-            .iter()
-            .any(|ty| matches!(ty, crate::semantic::TypeDesc::Fn { .. }))
-    {
-        return Err(format_error(
-            "bytecode version cannot contain V7 function types",
-        ));
-    }
-    if !matches!(version, V7 | V8)
-        && program.code.iter().any(|instruction| {
-            matches!(
-                instruction,
-                Instruction::FunctionRef(..)
-                    | Instruction::MakeClosure(..)
-                    | Instruction::CallIndirect(..)
-            )
-        })
-    {
-        return Err(format_error(
-            "bytecode version cannot contain V7 operations",
-        ));
-    }
-    output.extend_from_slice(&version.to_le_bytes());
+    output.push(FORMAT_MAJOR);
+    output.extend_from_slice(&program.features.to_le_bytes());
     put_usize(&mut output, program.code.len())?;
     put_usize(&mut output, program.constants.len())?;
     put_usize(&mut output, program.locals)?;
     put_usize(&mut output, program.functions.len())?;
     for (instruction, position) in program.code.iter().zip(&program.positions) {
-        if version == V1
-            && matches!(
-                instruction,
-                Instruction::Mutate(..)
-                    | Instruction::NativeLength(..)
-                    | Instruction::NativeSlice(..)
-                    | Instruction::NativeJoin(..)
-                    | Instruction::NativeSplit(..)
-            )
-        {
-            return Err(format_error("V1 bytecode cannot contain V2 operations"));
-        }
-        if version == V2
-            && matches!(
-                instruction,
-                Instruction::Dup
-                    | Instruction::ResultNew(..)
-                    | Instruction::ResultIsOk(..)
-                    | Instruction::ResultPayload(..)
-            )
-        {
-            return Err(format_error("V2 bytecode cannot contain V3 operations"));
-        }
-        if !matches!(version, V4 | V5 | V6 | V7 | V8)
-            && matches!(instruction, Instruction::MutatePath(..))
-        {
-            return Err(format_error(
-                "bytecode version cannot contain V4 operations",
-            ));
-        }
-        if !matches!(version, V5 | V6 | V7 | V8)
-            && matches!(
-                instruction,
-                Instruction::RefNew(..)
-                    | Instruction::RefGet(..)
-                    | Instruction::RefSet(..)
-                    | Instruction::WeakDowngrade(..)
-                    | Instruction::WeakUpgrade(..)
-                    | Instruction::OptionIsSome(..)
-                    | Instruction::OptionPayload(..)
-                    | Instruction::Pop(..)
-                    | Instruction::DropSlot(..)
-            )
-        {
-            return Err(format_error(
-                "bytecode version cannot contain V5 operations",
-            ));
-        }
         put_instruction(&mut output, attach_position(*instruction, *position))?;
         check_bytecode_size(&output, 0)?;
     }
@@ -161,52 +107,40 @@ pub(crate) fn encode(program: &Program) -> Result<Vec<u8>, Error> {
         put_usize(&mut output, function.params)?;
         put_usize(&mut output, function.locals)?;
     }
-    if matches!(version, V2 | V3 | V4 | V5 | V6 | V7 | V8) {
-        encode_type_metadata(program, &mut output)?;
+    encode_type_metadata(program, &mut output)?;
+    if program.mutation_paths.len() > MAX_ITEMS {
+        return Err(format_error("bytecode item limit exceeded"));
     }
-    if matches!(version, V4 | V5 | V6 | V7 | V8) {
-        if program.mutation_paths.len() > MAX_ITEMS {
+    put_usize(&mut output, program.mutation_paths.len())?;
+    for path in &program.mutation_paths {
+        if path.len() > MAX_ITEMS {
             return Err(format_error("bytecode item limit exceeded"));
         }
-        put_usize(&mut output, program.mutation_paths.len())?;
-        for path in &program.mutation_paths {
-            if path.len() > MAX_ITEMS {
-                return Err(format_error("bytecode item limit exceeded"));
-            }
-            check_bytecode_size(
-                &output,
-                8usize
-                    .checked_add(
-                        path.len()
-                            .checked_mul(4)
-                            .ok_or_else(|| format_error("bytecode length overflow"))?,
-                    )
-                    .ok_or_else(|| format_error("bytecode length overflow"))?,
-            )?;
-            put_usize(&mut output, path.len())?;
-            for step in path {
-                output.extend_from_slice(&step.to_le_bytes());
-            }
+        check_bytecode_size(
+            &output,
+            8usize
+                .checked_add(
+                    path.len()
+                        .checked_mul(4)
+                        .ok_or_else(|| format_error("bytecode length overflow"))?,
+                )
+                .ok_or_else(|| format_error("bytecode length overflow"))?,
+        )?;
+        put_usize(&mut output, path.len())?;
+        for step in path {
+            output.extend_from_slice(&step.to_le_bytes());
         }
     }
-    if matches!(version, V3 | V4 | V5 | V6 | V7 | V8) {
-        check_bytecode_size(&output, 1)?;
-        output.push(u8::from(program.entry_function.is_some()));
-        if let Some(entry) = program.entry_function {
-            put_usize(&mut output, entry)?;
-        }
+    check_bytecode_size(&output, 1)?;
+    output.push(u8::from(program.entry_function.is_some()));
+    if let Some(entry) = program.entry_function {
+        put_usize(&mut output, entry)?;
     }
     program.verify()?;
     check_bytecode_size(&output, 0)?;
-    if matches!(version, V6 | V7 | V8) {
-        encode_own_metadata(program, &mut output)?;
-    }
-    if matches!(version, V7 | V8) {
-        encode_function_metadata(program, &mut output)?;
-    }
-    if version == V8 {
-        encode_region_budgets(program, &mut output)?;
-    }
+    encode_own_metadata(program, &mut output)?;
+    encode_function_metadata(program, &mut output)?;
+    encode_region_budgets(program, &mut output)?;
     Ok(output)
 }
 
@@ -218,9 +152,17 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Program, Error> {
     if input.take(4)? != MAGIC {
         return Err(format_error("invalid bytecode magic"));
     }
-    let version = u16::from_le_bytes(input.take(2)?.try_into().unwrap());
-    if !matches!(version, V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8) {
-        return Err(format_error("unsupported bytecode version"));
+    let major = input.take(FORMAT_MAJOR_BYTES)?[0];
+    if major != FORMAT_MAJOR {
+        return Err(format_error("unsupported bytecode format"));
+    }
+    let features = u64::from_le_bytes(input.take(FEATURE_BYTES)?.try_into().unwrap());
+    let unknown = unsupported_features(features);
+    if !unknown.is_empty() {
+        return Err(format_error_owned(format!(
+            "bytecode requires unsupported features: {}",
+            unknown.join(", ")
+        )));
     }
     let code_count = input.count()?;
     let constant_count = input.count()?;
@@ -246,7 +188,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Program, Error> {
     for _ in 0..code_count {
         reserve_item(&mut code)?;
         reserve_item(&mut positions)?;
-        let (bare, position) = split_instruction(read_instruction(&mut input, version)?);
+        let (bare, position) = split_instruction(read_instruction(&mut input)?);
         code.push(bare);
         positions.push(position);
     }
@@ -275,39 +217,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Program, Error> {
         });
     }
     let (types, records, mut function_types, local_types) =
-        if matches!(version, V2 | V3 | V4 | V5 | V6 | V7 | V8) {
-            decode_type_metadata(&mut input, version, locals, &functions)?
-        } else {
-            (
-                vec![
-                    crate::semantic::TypeDesc::Int,
-                    crate::semantic::TypeDesc::Bool,
-                    crate::semantic::TypeDesc::String,
-                ],
-                Vec::new(),
-                functions
-                    .iter()
-                    .map(|_| crate::FunctionTypeInfo {
-                        params: Vec::new(),
-                        result: crate::semantic::TypeId(0),
-                        locals: Vec::new(),
-                        param_owns: Vec::new(),
-                        result_own: false,
-                        local_owns: Vec::new(),
-                        value_type: crate::semantic::TypeId(0),
-                        is_closure: false,
-                        captures: Vec::new(),
-                    })
-                    .collect(),
-                {
-                    let mut local_types = Vec::new();
-                    reserve_items(&mut local_types, locals)?;
-                    local_types.resize(locals, crate::semantic::TypeId(0));
-                    local_types
-                },
-            )
-        };
-    let mutation_paths = if matches!(version, V4 | V5 | V6 | V7 | V8) {
+        decode_type_metadata(&mut input, locals, &functions)?;
+    let mutation_paths = {
         let path_count = input.count()?;
         let mut paths = Vec::new();
         for _ in 0..path_count {
@@ -335,30 +246,22 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Program, Error> {
             paths.push(path);
         }
         paths
-    } else {
-        Vec::new()
     };
-    let entry_function = if matches!(version, V3 | V4 | V5 | V6 | V7 | V8) {
-        match input.u8()? {
-            0 => None,
-            1 => Some(input.usize()?),
-            _ => return Err(format_error("invalid bytecode entry marker")),
-        }
-    } else {
-        None
+    let entry_function = match input.u8()? {
+        0 => None,
+        1 => Some(input.usize()?),
+        _ => return Err(format_error("invalid bytecode entry marker")),
     };
-    // Older formats have no ownership tail. Their metadata still needs the
-    // same per-local shape as V6 so Program::verify can validate it uniformly.
+    // Every format carries the ownership tail, so Program::verify validates it
+    // uniformly and there is no older-format branch to special-case.
     let mut local_owns = vec![false; locals];
-    if matches!(version, V6 | V7 | V8) {
-        local_owns = read_owns(&mut input, locals)?;
-        for signature in &mut function_types {
-            signature.result_own = read_own(&mut input)?;
-            signature.param_owns = read_owns(&mut input, signature.params.len())?;
-            signature.local_owns = read_owns(&mut input, signature.locals.len())?;
-        }
+    local_owns = read_owns(&mut input, locals)?;
+    for signature in &mut function_types {
+        signature.result_own = read_own(&mut input)?;
+        signature.param_owns = read_owns(&mut input, signature.params.len())?;
+        signature.local_owns = read_owns(&mut input, signature.locals.len())?;
     }
-    if matches!(version, V7 | V8) {
+    {
         for signature in &mut function_types {
             signature.value_type = read_type_id(&mut input)?;
             signature.is_closure = read_own(&mut input)?;
@@ -385,16 +288,17 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Program, Error> {
             signature.captures = captures;
         }
     }
-    let region_budgets = if version == V8 {
-        read_region_budgets(&mut input, functions.len() + 1)?
-    } else {
-        Vec::new()
-    };
+    // The summaries in the file are re-derived during verification; what the
+    // decoder checks here is that the section is present, well-formed, and the
+    // right length, so a reader need not reproduce the compiler's byte-exact
+    // accounting to build an equivalent file.
+    let file_region_budgets = read_region_budgets(&mut input, functions.len() + 1)?;
+    let region_budgets = file_region_budgets;
     if input.offset != bytes.len() {
         return Err(format_error("trailing bytecode data"));
     }
     let program = Program {
-        version,
+        features,
         code,
         positions,
         constants,
@@ -409,9 +313,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Program, Error> {
         mutation_paths,
         region_budgets,
     };
-    if matches!(version, V5 | V6 | V7 | V8) {
-        validate_type_graph(&program.types, &program.records)?;
-    }
+    validate_type_graph(&program.types, &program.records)?;
     program.verify()?;
     Ok(program)
 }

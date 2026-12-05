@@ -1,6 +1,6 @@
 //! A bounded arena for objects stored as value slots.
 //!
-//! Legacy arenas are append-only. V8 uses generation-checked object slots whose
+//! Arenas are scoped: object slots are generation-checked rather than append-only.
 //! allocations are owned by runtime scopes and reclaimed on scope exit.
 
 use crate::budget::{
@@ -151,8 +151,7 @@ struct ObjectSlab<T> {
     memory: MemoryAuthority,
 }
 
-/// An object arena. V1-V7 use the append-only legacy representation; V8 uses
-/// scoped, generation-checked slots behind the same interface.
+/// An object arena over scoped, generation-checked object slots.
 pub struct Arena<T> {
     legacy: LegacyArena<T>,
     slab: ObjectSlab<T>,
@@ -161,10 +160,12 @@ pub struct Arena<T> {
 }
 
 impl<T> Arena<T> {
+    #[cfg(test)]
     pub fn new(quota_bytes: u64) -> Self {
         Self::with_max_handle(quota_bytes, u32::MAX)
     }
 
+    #[cfg(test)]
     pub fn with_max_handle(quota_bytes: u64, max_handle: u32) -> Self {
         Self {
             legacy: LegacyArena {

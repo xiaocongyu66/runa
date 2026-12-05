@@ -1,6 +1,6 @@
 use super::super::format::{Decoder, put_usize};
 use super::super::instruction::{put_instruction, read_instruction};
-use super::super::{V1, V2, V3, V4, V5, decode, encode};
+use super::super::{FORMAT_MAJOR, decode, encode, features};
 use crate::semantic::{RecordFieldLayout, RecordLayout, TypeDesc, TypeId};
 use crate::{Position, Program, vm::Instruction};
 
@@ -8,9 +8,10 @@ fn position() -> Position {
     Position { line: 1, column: 1 }
 }
 
-fn header(version: u16, code: &[u8]) -> Vec<u8> {
+fn header(features: u64, code: &[u8]) -> Vec<u8> {
     let mut bytes = b"RUAC".to_vec();
-    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.push(FORMAT_MAJOR);
+    bytes.extend_from_slice(&features.to_le_bytes());
     put_usize(&mut bytes, 1).unwrap(); // code
     put_usize(&mut bytes, 0).unwrap(); // constants
     put_usize(&mut bytes, 0).unwrap(); // locals
@@ -19,20 +20,24 @@ fn header(version: u16, code: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn tail(bytes: &mut Vec<u8>, version: u16) {
+fn tail(bytes: &mut Vec<u8>, _features: u64) {
+    // type metadata: 3 scalar types, no records, no function signatures
+    put_usize(bytes, 3).unwrap();
+    bytes.extend_from_slice(&[0, 1, 2]);
     put_usize(bytes, 0).unwrap(); // records
     put_usize(bytes, 0).unwrap(); // function signatures
     put_usize(bytes, 0).unwrap(); // main locals
-    if matches!(version, V4 | V5) {
-        put_usize(bytes, 0).unwrap(); // mutation paths
-    }
-    if matches!(version, V3 | V4 | V5) {
-        bytes.push(0); // no entry function
+    put_usize(bytes, 0).unwrap(); // mutation paths
+    bytes.push(0); // no entry function
+    put_usize(bytes, 0).unwrap(); // local owns
+    put_usize(bytes, 1).unwrap(); // region budget summaries: functions + 1
+    for _ in 0..4 {
+        put_usize(bytes, 0).unwrap();
     }
 }
 
 fn type_file(types: &[u8], extra_type_count: usize) -> Vec<u8> {
-    let mut bytes = header(V5, &[28]);
+    let mut bytes = header(features::SUPPORTED, &[28]);
     put_usize(&mut bytes, 3 + extra_type_count).unwrap();
     bytes.extend_from_slice(&[0, 1, 2]);
     bytes.extend_from_slice(types);
@@ -48,8 +53,8 @@ fn type_file(types: &[u8], extra_type_count: usize) -> Vec<u8> {
 
 #[test]
 fn v5_round_trip_uses_v4_layout() {
-    let program = Program {
-        version: V5,
+    let mut program = Program {
+        features: features::SUPPORTED,
         code: vec![Instruction::Halt],
         positions: vec![crate::Position { line: 1, column: 1 }],
         constants: Vec::new(),
@@ -75,10 +80,11 @@ fn v5_round_trip_uses_v4_layout() {
         mutation_paths: vec![vec![15]],
         region_budgets: Vec::new(),
     };
-    // Start from the production encoder so this exercises the actual V5 layout.
+    program.region_budgets = program.region_budget_summaries().unwrap();
+    program.region_budgets = program.region_budget_summaries().unwrap();
     let bytes = encode(&program).unwrap();
     let program = decode(&bytes).unwrap();
-    assert_eq!(program.version, V5);
+    assert_eq!(program.features, features::SUPPORTED);
     assert_eq!(
         program.types,
         vec![
@@ -97,15 +103,16 @@ fn v5_round_trip_uses_v4_layout() {
     assert_eq!(program.mutation_paths, vec![vec![15]]);
     assert_eq!(encode(&program).unwrap(), bytes);
     // No new metadata section: after local metadata comes the path table,
-    // then exactly the V4 entry marker.
+    // then exactly one entry marker.
     let mut input = Decoder {
         bytes: &bytes,
         offset: 0,
     };
     input.take(4).unwrap();
+    assert_eq!(input.take(1).unwrap()[0], FORMAT_MAJOR);
     assert_eq!(
-        u16::from_le_bytes(input.take(2).unwrap().try_into().unwrap()),
-        V5
+        u64::from_le_bytes(input.take(8).unwrap().try_into().unwrap()),
+        features::SUPPORTED
     );
     assert_eq!(input.count().unwrap(), 1);
     assert_eq!(input.count().unwrap(), 0);
@@ -152,49 +159,10 @@ fn v5_instruction_encodings_round_trip() {
             bytes: &bytes,
             offset: 0,
         };
-        let decoded = read_instruction(&mut input, V5).unwrap();
-        assert_eq!(input.offset, bytes.len());
+        let decoded = read_instruction(&mut input).unwrap();
         let mut round_trip = Vec::new();
         put_instruction(&mut round_trip, decoded).unwrap();
-        assert_eq!(round_trip, bytes);
-    }
-}
-
-#[test]
-fn old_versions_reject_v5_tags_and_opcodes() {
-    for version in [V1, V2, V3, V4] {
-        for tag in [6u8, 7, 8] {
-            let mut bytes = header(version, &[28]);
-            if version == V1 {
-                bytes.extend_from_slice(&[tag]);
-            } else {
-                put_usize(&mut bytes, 3).unwrap();
-                bytes.extend_from_slice(&[0, 1, 2, tag]);
-            }
-            if tag != 6 {
-                put_usize(&mut bytes, 0).unwrap();
-            }
-            assert!(
-                decode(&bytes).is_err(),
-                "version {version} accepted tag {tag}"
-            );
-        }
-        for tag in 46u8..=54 {
-            let mut operands = Vec::new();
-            if matches!(tag, 46..=50 | 52 | 54) {
-                put_usize(&mut operands, 0).unwrap();
-            }
-            put_usize(&mut operands, 1).unwrap();
-            put_usize(&mut operands, 1).unwrap();
-            let mut bytes = vec![tag];
-            bytes.extend_from_slice(&operands);
-            let mut input = Decoder {
-                bytes: &bytes,
-                offset: 0,
-            };
-            assert!(read_instruction(&mut input, version).is_err());
-            assert!(decode(&header(version, &[tag])).is_err());
-        }
+        assert_eq!(round_trip, bytes, "op {op:?} did not round-trip");
     }
 }
 
@@ -202,10 +170,10 @@ fn old_versions_reject_v5_tags_and_opcodes() {
 fn v5_rejects_unknown_tags_opcodes_and_oversized_slots() {
     let mut bytes = type_file(&[9], 1);
     assert!(decode(&bytes).is_err());
-    let mut unknown_opcode = header(V5, &[55]);
+    let mut unknown_opcode = header(features::SUPPORTED, &[55]);
     put_usize(&mut unknown_opcode, 3).unwrap();
     unknown_opcode.extend_from_slice(&[0, 1, 2]);
-    tail(&mut unknown_opcode, V5);
+    tail(&mut unknown_opcode, features::SUPPORTED);
     assert!(decode(&unknown_opcode).is_err());
     let mut slot = vec![54];
     put_usize(&mut slot, usize::MAX).unwrap();
@@ -216,17 +184,17 @@ fn v5_rejects_unknown_tags_opcodes_and_oversized_slots() {
         offset: 0,
     };
     assert!(matches!(
-        read_instruction(&mut input, V5).unwrap(),
+        read_instruction(&mut input).unwrap(),
         Instruction::DropSlot(slot, p) if slot == usize::MAX && p == position()
     ));
     bytes.clear();
-    bytes.extend_from_slice(&header(V5, &[54]));
+    bytes.extend_from_slice(&header(features::SUPPORTED, &[54]));
     put_usize(&mut bytes, 0).unwrap();
     put_usize(&mut bytes, 1).unwrap();
     put_usize(&mut bytes, 1).unwrap();
     put_usize(&mut bytes, 3).unwrap();
     bytes.extend_from_slice(&[0, 1, 2]);
-    tail(&mut bytes, V5);
+    tail(&mut bytes, features::SUPPORTED);
     assert!(decode(&bytes).is_err());
 }
 
@@ -252,7 +220,7 @@ fn v5_rejects_malicious_type_graphs() {
     put_usize(&mut cyclic, 3).unwrap();
     assert!(decode(&type_file(&cyclic, 1)).is_err());
     // One record with a field pointing back to type 3.
-    let mut malicious = header(V5, &[28]);
+    let mut malicious = header(features::SUPPORTED, &[28]);
     put_usize(&mut malicious, 4).unwrap();
     malicious.extend_from_slice(&[0, 1, 2, 4]);
     put_usize(&mut malicious, 0).unwrap();
@@ -315,8 +283,8 @@ fn type_graph_is_iterative_at_depth_boundary() {
 
 #[test]
 fn v5_decode_fills_legacy_ownership_shapes() {
-    let program = Program {
-        version: V5,
+    let mut program = Program {
+        features: features::SUPPORTED,
         code: vec![Instruction::Halt, Instruction::Int(1), Instruction::Return],
         positions: vec![crate::Position { line: 1, column: 1 }; 3],
         constants: Vec::new(),
@@ -347,6 +315,7 @@ fn v5_decode_fills_legacy_ownership_shapes() {
         mutation_paths: Vec::new(),
         region_budgets: Vec::new(),
     };
+    program.region_budgets = program.region_budget_summaries().unwrap();
     let decoded = decode(&encode(&program).unwrap()).unwrap();
     assert_eq!(decoded.local_owns, vec![false]);
     assert_eq!(decoded.function_types[0].param_owns, vec![false]);

@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::vm::native::native_id;
+
 fn scalar_types() -> Vec<TypeDesc> {
     vec![TypeDesc::Int, TypeDesc::Bool, TypeDesc::String]
 }
@@ -16,7 +18,6 @@ fn check(
     records: &[crate::semantic::RecordLayout],
 ) -> Result<(), Error> {
     verify(VerifyInput {
-        version: crate::bytecode::V2,
         ops,
         types,
         constant_count,
@@ -473,7 +474,6 @@ fn extended_mutation_typed_verifier_checks_path_metadata_and_types() {
         let mut ops = prefix.clone();
         ops.extend(suffix);
         verify(VerifyInput {
-            version: crate::bytecode::V4,
             ops: &ops,
             types: &types,
             constant_count: 0,
@@ -660,7 +660,11 @@ fn native_collection_typed_verifier_accepts_valid_signatures() {
     let cases = [
         vec![
             TypedOp::Str(0),
-            TypedOp::NativeLength,
+            TypedOp::NativeCall {
+                native_id: native_id::LENGTH,
+                argc: 1,
+                type_id: 0,
+            },
             TypedOp::Print,
             TypedOp::Halt,
         ],
@@ -669,7 +673,11 @@ fn native_collection_typed_verifier_accepts_valid_signatures() {
                 type_id: 3,
                 count: 0,
             },
-            TypedOp::NativeLength,
+            TypedOp::NativeCall {
+                native_id: native_id::LENGTH,
+                argc: 1,
+                type_id: 0,
+            },
             TypedOp::Print,
             TypedOp::Halt,
         ],
@@ -677,7 +685,11 @@ fn native_collection_typed_verifier_accepts_valid_signatures() {
             TypedOp::Str(0),
             TypedOp::Int,
             TypedOp::Int,
-            TypedOp::NativeSlice { type_id: 2 },
+            TypedOp::NativeCall {
+                native_id: native_id::SLICE,
+                argc: 3,
+                type_id: 2,
+            },
             TypedOp::Print,
             TypedOp::Halt,
         ],
@@ -688,7 +700,11 @@ fn native_collection_typed_verifier_accepts_valid_signatures() {
             },
             TypedOp::Int,
             TypedOp::Int,
-            TypedOp::NativeSlice { type_id: 3 },
+            TypedOp::NativeCall {
+                native_id: native_id::SLICE,
+                argc: 3,
+                type_id: 3,
+            },
             TypedOp::Print,
             TypedOp::Halt,
         ],
@@ -698,14 +714,22 @@ fn native_collection_typed_verifier_accepts_valid_signatures() {
                 count: 0,
             },
             TypedOp::Str(0),
-            TypedOp::NativeJoin,
+            TypedOp::NativeCall {
+                native_id: native_id::JOIN,
+                argc: 2,
+                type_id: 2,
+            },
             TypedOp::Print,
             TypedOp::Halt,
         ],
         vec![
             TypedOp::Str(0),
             TypedOp::Str(0),
-            TypedOp::NativeSplit { type_id: 4 },
+            TypedOp::NativeCall {
+                native_id: native_id::SPLIT,
+                argc: 2,
+                type_id: 4,
+            },
             TypedOp::Print,
             TypedOp::Halt,
         ],
@@ -725,12 +749,24 @@ fn native_collection_typed_verifier_rejects_wrong_signatures() {
         TypeDesc::Array(TypeId(2)),
     ];
     let cases = [
-        vec![TypedOp::Int, TypedOp::NativeLength, TypedOp::Halt],
+        vec![
+            TypedOp::Int,
+            TypedOp::NativeCall {
+                native_id: native_id::LENGTH,
+                argc: 1,
+                type_id: 0,
+            },
+            TypedOp::Halt,
+        ],
         vec![
             TypedOp::Str(0),
             TypedOp::Int,
             TypedOp::Int,
-            TypedOp::NativeSlice { type_id: 3 },
+            TypedOp::NativeCall {
+                native_id: native_id::SLICE,
+                argc: 3,
+                type_id: 3,
+            },
             TypedOp::Halt,
         ],
         vec![
@@ -739,18 +775,27 @@ fn native_collection_typed_verifier_rejects_wrong_signatures() {
                 count: 0,
             },
             TypedOp::Str(0),
-            TypedOp::NativeJoin,
+            TypedOp::NativeCall {
+                native_id: native_id::JOIN,
+                argc: 2,
+                type_id: 2,
+            },
             TypedOp::Halt,
         ],
         vec![
             TypedOp::Str(0),
             TypedOp::Str(0),
-            TypedOp::NativeSplit { type_id: 3 },
+            TypedOp::NativeCall {
+                native_id: native_id::SPLIT,
+                argc: 2,
+                type_id: 3,
+            },
             TypedOp::Halt,
         ],
     ];
-    for ops in cases {
-        assert!(check(&ops, &types, 1, 0, &[], &[], &[], &[]).is_err());
+    for (index, ops) in cases.iter().enumerate() {
+        let error = check(ops, &types, 1, 0, &[], &[], &[], &[]);
+        assert!(error.is_err(), "case {index} was accepted");
     }
 }
 
@@ -798,7 +843,6 @@ fn region_budget_summary_reports_static_stack_and_local_peaks() {
         captures: Vec::new(),
     }];
     let summaries = verify_with_summary(VerifyInput {
-        version: crate::bytecode::V2,
         ops: &ops,
         types: &scalar_types(),
         constant_count: 0,
@@ -829,4 +873,27 @@ fn region_budget_summary_reports_static_stack_and_local_peaks() {
             },
         ]
     );
+}
+
+#[test]
+fn native_call_signature_table_rejects_int_as_length() {
+    let types = vec![
+        TypeDesc::Int,
+        TypeDesc::Bool,
+        TypeDesc::String,
+        TypeDesc::Array(TypeId(0)),
+        TypeDesc::Array(TypeId(2)),
+    ];
+    // Int is TypeId(0), which is neither String nor [Int].
+    let ops = vec![
+        TypedOp::Int,
+        TypedOp::NativeCall {
+            native_id: crate::vm::native::native_id::LENGTH,
+            argc: 1,
+            type_id: 0,
+        },
+        TypedOp::Halt,
+    ];
+    let error = check(&ops, &types, 1, 0, &[], &[], &[], &[]).unwrap_err();
+    assert_eq!(error.message, "native argument type mismatch");
 }

@@ -1,22 +1,10 @@
 use super::format::{
     Decoder, check_bytecode_size, format_error, put_usize, reserve_item, reserve_items,
 };
-use super::{MAX_ITEMS, MAX_STRING_BYTES, V3, V4, V5, V6, V7, V8};
+use super::{MAX_ITEMS, MAX_STRING_BYTES};
 use crate::{Error, FunctionInfo, Program};
 
 pub(super) fn encode_type_metadata(program: &Program, output: &mut Vec<u8>) -> Result<(), Error> {
-    if !matches!(program.version, V5 | V6 | V7 | V8)
-        && program.types.iter().any(|ty| {
-            matches!(
-                ty,
-                crate::semantic::TypeDesc::Ref(_)
-                    | crate::semantic::TypeDesc::WeakRef(_)
-                    | crate::semantic::TypeDesc::Option(_)
-            )
-        })
-    {
-        return Err(format_error("bytecode version cannot contain V5 type tags"));
-    }
     if program.types.len() > MAX_ITEMS
         || program.records.len() > MAX_ITEMS
         || program.function_types.len() > MAX_ITEMS
@@ -79,11 +67,6 @@ pub(super) fn encode_type_metadata(program: &Program, output: &mut Vec<u8>) -> R
                 put_type_id(output, *item)?;
             }
             crate::semantic::TypeDesc::Fn { params, result } => {
-                if !matches!(program.version, V7 | V8) {
-                    return Err(format_error(
-                        "bytecode version cannot contain V7 function types",
-                    ));
-                }
                 if params.len() > MAX_ITEMS {
                     return Err(format_error("bytecode item limit exceeded"));
                 }
@@ -200,7 +183,6 @@ type TypeMetadata = (
 
 pub(super) fn decode_type_metadata(
     input: &mut Decoder<'_>,
-    version: u16,
     locals: usize,
     functions: &[FunctionInfo],
 ) -> Result<TypeMetadata, Error> {
@@ -221,14 +203,14 @@ pub(super) fn decode_type_metadata(
                 u32::try_from(input.usize()?)
                     .map_err(|_| format_error("record id exceeds format limit"))?,
             )),
-            5 if matches!(version, V3 | V4 | V5 | V6 | V7 | V8) => TypeDesc::Result {
+            5 => TypeDesc::Result {
                 ok: read_type_id(input)?,
                 err: read_type_id(input)?,
             },
-            6 if matches!(version, V5 | V6 | V7 | V8) => TypeDesc::Ref(read_type_id(input)?),
-            7 if matches!(version, V5 | V6 | V7 | V8) => TypeDesc::WeakRef(read_type_id(input)?),
-            8 if matches!(version, V5 | V6 | V7 | V8) => TypeDesc::Option(read_type_id(input)?),
-            9 if matches!(version, V7 | V8) => {
+            6 => TypeDesc::Ref(read_type_id(input)?),
+            7 => TypeDesc::WeakRef(read_type_id(input)?),
+            8 => TypeDesc::Option(read_type_id(input)?),
+            9 => {
                 let count = input.count()?;
                 let mut params = Vec::new();
                 reserve_items(&mut params, count)?;

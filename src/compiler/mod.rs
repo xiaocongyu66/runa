@@ -1,7 +1,7 @@
 use crate::{
     Error, Position,
     parser::{NodeId, Stmt},
-    semantic::{BindingId, ClosureInfo, FunctionId, NativeFunction, ResolvedProgram, terminates},
+    semantic::{BindingId, ClosureInfo, FunctionId, ResolvedProgram, terminates},
     vm::Instruction,
 };
 use std::collections::HashMap;
@@ -15,92 +15,11 @@ pub(super) struct LoopContext {
     pub(super) breaks: Vec<usize>,
 }
 
-fn statement_requires_v5(statement: &Stmt) -> bool {
-    match statement {
-        Stmt::Drop { .. } | Stmt::Expr(_, _) => true,
-        Stmt::ExportFn { function, .. } => statement_requires_v5(function),
-        Stmt::Function { body, .. } | Stmt::While(_, body, _) | Stmt::Block(body) => {
-            body.iter().any(statement_requires_v5)
-        }
-        Stmt::If(_, then_branch, else_branch, _) => {
-            then_branch.iter().any(statement_requires_v5)
-                || else_branch.iter().flatten().any(statement_requires_v5)
-        }
-        Stmt::Match { arms, .. } => arms
-            .iter()
-            .any(|arm| arm.body.iter().any(statement_requires_v5)),
-        _ => false,
-    }
-}
-
 pub fn compile(
     statements: Vec<Stmt>,
     resolved: ResolvedProgram,
     fuse: bool,
 ) -> Result<crate::Program, Error> {
-    compile_with_mode(statements, resolved, fuse, true)
-}
-
-pub fn compile_legacy(
-    statements: Vec<Stmt>,
-    resolved: ResolvedProgram,
-    fuse: bool,
-) -> Result<crate::Program, Error> {
-    compile_with_mode(statements, resolved, fuse, false)
-}
-
-fn compile_with_mode(
-    statements: Vec<Stmt>,
-    resolved: ResolvedProgram,
-    fuse: bool,
-    needs_v8: bool,
-) -> Result<crate::Program, Error> {
-    let needs_v3 = resolved.main_function.is_some()
-        || resolved
-            .type_table
-            .iter()
-            .any(|ty| matches!(ty, crate::semantic::TypeDesc::Result { .. }))
-        || resolved
-            .native_calls
-            .values()
-            .any(|native| matches!(native, NativeFunction::Ok | NativeFunction::Err));
-    let needs_v7 = !resolved.closures.is_empty()
-        || !resolved.function_refs.is_empty()
-        || resolved
-            .type_table
-            .iter()
-            .any(|ty| matches!(ty, crate::semantic::TypeDesc::Fn { .. }));
-    let needs_v6 = resolved.uses_own;
-    let needs_v5 = needs_v8
-        || needs_v7
-        || needs_v6
-        || resolved.type_table.iter().any(|ty| {
-            matches!(
-                ty,
-                crate::semantic::TypeDesc::Ref(_)
-                    | crate::semantic::TypeDesc::WeakRef(_)
-                    | crate::semantic::TypeDesc::Option(_)
-            )
-        })
-        || resolved.native_calls.values().any(|native| {
-            matches!(
-                native,
-                NativeFunction::Ref
-                    | NativeFunction::RefGet
-                    | NativeFunction::RefSet
-                    | NativeFunction::WeakDowngrade
-                    | NativeFunction::WeakUpgrade
-            )
-        })
-        || statements.iter().any(statement_requires_v5);
-    let needs_v2 = !resolved.record_layouts.is_empty()
-        || !resolved.native_calls.is_empty()
-        || resolved.type_table.len() > 3
-        || resolved
-            .function_types
-            .iter()
-            .any(|(params, result)| params.iter().any(|ty| ty.0 > 2) || result.0 > 2)
-        || resolved.bindings.iter().any(|binding| binding.ty.0 > 2);
     let mut c = Compiler {
         code: Vec::new(),
         constants: Vec::new(),
@@ -115,13 +34,9 @@ fn compile_with_mode(
         local_types: Vec::new(),
         local_owns: Vec::new(),
         function_types: Vec::new(),
-        typed_slots: needs_v2 || needs_v5,
         fuse,
         functions: Vec::new(),
         mutation_paths: Vec::new(),
-        needs_v4: false,
-        needs_v5,
-        needs_v8,
         resolved,
         current_function: None,
     };
@@ -181,7 +96,7 @@ fn compile_with_mode(
                 c.max_local = c.max_local.max(c.next_local);
             }
             c.statements(body)?;
-            if !c.typed_slots || !matches!(c.code.last(), Some(Instruction::Return)) {
+            if !matches!(c.code.last(), Some(Instruction::Return)) {
                 c.code.push(Instruction::Return);
             }
             c.region_root_locals.push(c.scope_bindings[0].len());
@@ -229,37 +144,20 @@ fn compile_with_mode(
         code.push(bare);
         positions.push(position);
     }
-    let region_budgets = if needs_v8 {
-        c.region_root_locals
-            .iter()
-            .map(|root_locals| crate::typed_verify::RegionBudgetSummary {
-                max_stack_slots: 0,
-                max_scope_depth: 0,
-                root_local_slots: *root_locals,
-                max_active_slots: 0,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let region_budgets = c
+        .region_root_locals
+        .iter()
+        .map(|root_locals| crate::typed_verify::RegionBudgetSummary {
+            max_stack_slots: 0,
+            max_scope_depth: 0,
+            root_local_slots: *root_locals,
+            max_active_slots: 0,
+        })
+        .collect::<Vec<_>>();
     let mut program = crate::Program {
-        version: if needs_v8 {
-            crate::bytecode::V8
-        } else if needs_v7 {
-            crate::bytecode::V7
-        } else if needs_v6 {
-            crate::bytecode::V6
-        } else if c.needs_v5 {
-            crate::bytecode::V5
-        } else if c.needs_v4 {
-            crate::bytecode::V4
-        } else if needs_v3 {
-            crate::bytecode::V3
-        } else if c.typed_slots {
-            crate::bytecode::V2
-        } else {
-            crate::bytecode::V1
-        },
+        // One format, one capability set. Adding a capability sets a feature bit
+        // rather than picking a version, so there is no ladder to climb here.
+        features: crate::bytecode::features::SUPPORTED,
         code,
         positions,
         constants: c.constants,
@@ -274,9 +172,7 @@ fn compile_with_mode(
         mutation_paths: c.mutation_paths,
         region_budgets,
     };
-    if needs_v8 {
-        program.region_budgets = program.region_budget_summaries()?;
-    }
+    program.region_budgets = program.region_budget_summaries()?;
     program.verify()?;
     Ok(program)
 }
@@ -295,13 +191,9 @@ pub(super) struct Compiler {
     local_types: Vec<crate::semantic::TypeId>,
     local_owns: Vec<bool>,
     function_types: Vec<crate::FunctionTypeInfo>,
-    typed_slots: bool,
     fuse: bool,
     functions: Vec<crate::FunctionInfo>,
     mutation_paths: Vec<Vec<u32>>,
-    needs_v4: bool,
-    needs_v5: bool,
-    needs_v8: bool,
     resolved: ResolvedProgram,
     current_function: Option<FunctionId>,
 }
@@ -358,7 +250,7 @@ impl Compiler {
             self.max_local = self.max_local.max(self.next_local);
         }
         self.statements(&closure.body)?;
-        if !self.typed_slots || !matches!(self.code.last(), Some(Instruction::Return)) {
+        if !matches!(self.code.last(), Some(Instruction::Return)) {
             self.code.push(Instruction::Return);
         }
         self.region_root_locals.push(self.scope_bindings[0].len());
@@ -485,7 +377,7 @@ impl Compiler {
     }
 
     fn push_scope_at(&mut self, position: Position, local_base: usize) {
-        if self.needs_v8 {
+        {
             let scope_id = self.next_scope_id;
             self.next_scope_id += 1;
             let site = self.code.len();
@@ -505,16 +397,10 @@ impl Compiler {
                     Instruction::EnterScope(scope_id, local_base, local_slots, position);
             }
             for binding in bindings.into_iter().rev() {
-                if self.needs_v5
-                    && fallthrough
-                    && let Some(slot) = self.binding_slots.remove(&binding)
-                {
+                if fallthrough && let Some(slot) = self.binding_slots.remove(&binding) {
                     self.code.push(Instruction::DropSlot(slot, position));
                 }
                 self.binding_slots.remove(&binding);
-                if !self.typed_slots {
-                    self.next_local -= 1;
-                }
             }
         }
         if fallthrough && let Some((_, scope_id, _)) = runtime_scope {
@@ -523,9 +409,6 @@ impl Compiler {
     }
 
     fn drop_loop_scopes(&mut self, scope_depth: usize, position: Position) {
-        if !self.needs_v5 {
-            return;
-        }
         let mut bindings = Vec::new();
         for scope in self.scope_bindings.iter().skip(scope_depth).rev() {
             bindings.extend(scope.iter().rev().copied());
@@ -535,7 +418,7 @@ impl Compiler {
                 self.code.push(Instruction::DropSlot(*slot, position));
             }
         }
-        if self.needs_v8 {
+        {
             self.code.push(Instruction::UnwindScopes(
                 scope_depth.saturating_sub(1),
                 position,
@@ -545,7 +428,7 @@ impl Compiler {
 
     fn statements(&mut self, ss: &[Stmt]) -> Result<(), Error> {
         let mut reserved = self.next_local..self.next_local;
-        if self.needs_v8 && self.typed_slots && !self.runtime_scopes.is_empty() {
+        if !self.runtime_scopes.is_empty() {
             // EnterScope encodes one contiguous range, including declarations after a child block.
             for s in ss {
                 if let Stmt::Let(_, _, span, _, _, node) = s {

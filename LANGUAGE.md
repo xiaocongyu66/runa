@@ -101,7 +101,7 @@ fn add(a: Int, b: Int) -> Int {
 - `break` 和 `continue` 只能出现在循环体内，分别退出最近一层循环或继续最近一层循环的下一次迭代。
 - 每个函数拥有独立调用帧与独立局部作用域；参数默认按值传入，`own` 参数按移动语义传入，函数内局部变量与调用者的同名变量互不影响。顶层函数不能捕获顶层或其他函数的局部变量；闭包可按第 4.5 节规则捕获词法作用域中的值。
 - `drop(identifier)` 显式释放简单局部绑定持有的 Ref/WeakRef 计数或 own 值；释放后该绑定不可再读取、赋值、mutation 或重复 drop。块、分支、循环体作用域正常退出时也释放其中绑定；`break` 和 `continue` 在跳转前释放被退出的循环作用域；函数返回释放当前帧局部和临时操作数。
-- 变量名和函数名在语义分析阶段解析为本次编译内的绑定身份；编译器消费这些身份生成引用，并独立分配局部槽位。V1 在块结束后复用不再存活的局部槽位；V2 至 V7 当前采用单调分配、不在块退出时复用，以简化复合类型、初始化状态与显式 drop 验证。这一布局机制不改变词法作用域或变量可见性。
+- 变量名和函数名在语义分析阶段解析为本次编译内的绑定身份；编译器消费这些身份生成引用，并独立分配局部槽位。当前采用单调分配，不在块退出时复用，以简化复合类型、初始化状态与显式 drop 验证；区域的活跃槽位峰值由 region budget 摘要记录，运行时按栈预算扣减。这一布局机制不改变词法作用域或变量可见性。
 
 ## 4. 类型系统
 
@@ -156,6 +156,24 @@ fn add(a: Int, b: Int) -> Int {
 
 后缀 `expr?` 的操作数必须为 `Result<T, E>`，所在函数或入口 `main` 必须返回 `Result<U, E>`，且错误类型完全一致。成功时表达式产生 `T`；失败时以 `Err(E)` 从当前函数提前返回，后续语句不执行。`?` 不捕获算术、越界或配额等运行时错误。
 
+`?` 是"传播一个已经构造出来的 `Err`"的语法缩写，不是"捕获运行时错误"的机制。除零、越界、溢出、配额耗尽等运行时故障直接终止当前 run 并返回给宿主，`?` 对它们无效。要让某个索引或算术操作可恢复，必须显式返回 `Result` 的安全访问函数，再对其用 `?`：
+
+```text
+fn safe_get(values: [Int], index: Int) -> Result<Int, String> {
+    if index < 0 { return Err("negative index") }
+    if index >= length(values) { return Err("out of bounds") }
+    return Ok(values[index])
+}
+
+fn total(values: [Int]) -> Result<Int, String> {
+    let first = safe_get(values, 0)?
+    let second = safe_get(values, 1)?
+    return Ok(first + second)
+}
+```
+
+直接写 `values[index]` 越界仍会终止 run；`values[index]?` 不是合法恢复路径，因为下标表达式的静态类型是 `Int` 而非 `Result`。这条规则让每个运行时故障的可见位置保留在源码上，而不是被隐式套上一层 `Result`。
+
 ```text
 fn parse(value: Result<Int, String>) -> Result<Int, String> {
     let parsed = value?
@@ -170,7 +188,9 @@ fn classify(value: Result<Int, String>) -> Int {
 }
 ```
 
-`match` 接受 Result 或 Option。Result match 必须恰好包含一个 `Ok(name)` 和一个 `Err(name)` 分支，payload 分别按 `T`、`E` 绑定；Option match 必须恰好包含一个 `Some(name)` 和一个 `None` 分支，payload 按 `T` 绑定。缺支、重复支、类型不匹配或通配支是静态错误。payload 绑定为各自分支内的不可变局部变量。分支间逗号可省略，换行或分号也可分隔。
+`match` 是语句，不是表达式：分支体是语句块，`match` 整体不产值，因此不能出现在需要表达式的位置。这与 `if`、`while` 一致——`match` 不引入"块产值"语义，也就不会连锁要求 `if` 也能产值。`match` 接受 Result 或 Option。Result match 必须恰好包含一个 `Ok(name)` 和一个 `Err(name)` 分支，payload 分别按 `T`、`E` 绑定；Option match 必须恰好包含一个 `Some(name)` 和一个 `None` 分支，payload 按 `T` 绑定。缺支、重复支、类型不匹配或通配支是静态错误。payload 绑定为各自分支内的不可变局部变量。分支间逗号可省略，换行或分号也可分隔。
+
+不提供 `_` 通配模式：穷尽性靠"必须写全所有变体"达成，强度等同通配符穷尽检查，但不存在"通配支掩盖漏处理"的可能。没有用户定义枚举，也就不存在枚举变体覆盖问题；该规则随用户枚举引入时同步扩展。
 
 ### 4.3 Ref、WeakRef 与显式 drop
 
@@ -240,10 +260,10 @@ print(first())         // 4
 - 整数运算采用 checked 运算；溢出、除零和不可表示的除法/取模结果会产生运行时错误，不执行环绕运算。
 - `print(expression)` 将表达式值写成一行；字符串输出其内容，布尔输出 `true` 或 `false`，整数输出十进制表示，数组输出 `[item, item]`，record 输出 `Name { field: value, ... }`，Result 输出 `Ok(value)` 或 `Err(error)`，Option 输出 `None` 或 `Some(value)`，Ref/WeakRef 输出包含 slot 与 generation 的诊断身份字符串，函数值输出模板身份而不暴露捕获环境。
 - 虚拟机为字节码维护操作数栈、局部槽位和调用帧。函数调用为每次调用分配独立局部帧，返回时释放该帧并把返回值压回调用者操作数栈。
-- `compile` 在返回 `Program` 前通过内部验证器检查常量索引、局部槽位、函数索引、调用实参栈效果、跳转目标、栈下溢和控制流合流。V1 使用栈深验证；V2 额外跟踪操作数栈类型、局部变量初始化状态和复合类型布局；V3 在此基础上验证 Result 构造、判别、payload 提取和入口函数元数据；V4 增加扩展 mutation 路径验证；V5 增加 Ref/WeakRef/Option 类型、引用操作、显式 drop、局部 dropped 状态和类型图无环/深度检查；V6 增加 own 元数据、owned 操作数标记、局部 moved 状态、own 构造/移动/克隆/投影以及 Call/Return 所有权匹配；V7 增加 Fn 类型、函数值/闭包元数据、MakeClosure 捕获校验和 CallIndirect 调用验证。`run` 只执行已编译和验证的 `Program`，不重复验证。验证器把主程序和每个函数体当作独立区域，禁止跨区域跳转或落穿，并拒绝函数体中的 `Halt`。
+- `compile` 在返回 `Program` 前通过内部验证器检查常量索引、局部槽位、函数索引、调用实参栈效果、跳转目标、栈下溢和控制流合流。verifier 跟踪操作数栈类型、局部变量初始化状态与复合类型布局，验证 Result/Option 的构造、判别与 payload 提取、Ref/WeakRef 引用操作与显式 drop、局部 dropped 状态、类型图无环与深度、own 元数据与 owned 操作数标记、局部 moved 状态、own 构造/移动/克隆/投影、Call/Return 所有权匹配、Fn 类型与函数值/闭包元数据、MakeClosure 捕获校验与 CallIndirect 调用验证，以及 scope 进入/退出与 region 预算一致性。`run` 只执行已编译和验证的 `Program`，不重复验证。验证器把主程序和每个函数体当作独立区域，禁止跨区域跳转或落穿，并拒绝函数体中的 `Halt`。
 - 每条实际执行的字节码指令均计入 Budget；`run_with_budget` 按 `instruction_batch` 批量扣减，嵌入预设为 64，批处理预设为 4096。软阈值触发一次 `BudgetWarning` 回调，宿主返回 `false` 时立即中止；硬阈值返回 `Resource`。`BudgetWarning` 和 `Error::resource_detail()` 包含作用域、资源维度、已用/剩余/请求量和硬上限；指令耗尽详情中的 `requested` 是下一条指令的单步额度，`remaining` 是当前批次预扣前尚未预留的额度。旧 `run` API 保留原有错误消息且不附带结构化详情。
-- `Budget.memory` 是 `run_with_budget` 的单次运行**共享总额**，其语义是"当前同时存活的逻辑字节上限"，不是累计分配上限：arena、运行期动态字符串、RC 堆和 own 堆四类受管分配都向同一账本 charge，并在真实释放点 refund——arena/字符串在作用域退出或展开时释放并退还，RC 在最后一个强引用或弱引用生命周期结束时退还，own 在 `take`/drop 的实际消费点退还。因此长任务只需给出峰值而非历史总量；释放的额度会被后续分配复用。move、transfer 与跨作用域逃逸只转移归属，不重复收费；`memory.soft <= memory.hard` 在配置校验时检查。只有一条权威生效：附加共享账本时，各资源池自身的上限由账本统一裁定，不再做重复的池级检查；未附加账本的旧 API 才逐池检查。计费对象是已纳入逻辑计量的运行期分配：内联短字符串与 Program 常量池不计入，运行期分配的字符串才计入。超限在触发分配的指令位置返回 `Resource`，消息为 `shared memory budget exceeded`，detail 的 `dimension` 为 `Memory`，并给出 `requested`、`remaining` 与 `limit`；分配失败时账本与该资源池的用量都保持不变。软阈值在指令边界触发一次 `Memory` 维度的 `BudgetWarning`，宿主返回 `false` 即中止且当前申请未提交。**该错误不携带"哪个作用域超限"的归因信息**：detail 的 scope 固定为 run 级，宿主只能据内存维度与数量选择调大预算或终止，不能据此缩小某个作用域。旧 `run`/`run_with_value_slot_limit`/`run_with_limits`/`run_with_rc_limit`/`run_with_own_limit` 不附加共享账本，各自保持原有的独立逐池配额。
-- `run_with_value_slot_limit` 可配置 VM 活跃值槽预算，计量指令边界上的 `operand_stack.len() + locals.len()`；默认 `run` 使用 1,000,000 个槽位。超限在栈增长或函数调用位置返回 `Resource`。该逻辑计数不限制 Vec 保留容量、Rust 分配器开销、Program 常量、宿主输出缓冲或进程总内存。
+- `Budget.memory` 是 `run_with_budget` 的单次运行**共享总额**，其语义是"当前同时存活的逻辑字节上限"，不是累计分配上限：arena、运行期动态字符串、RC 堆和 own 堆四类受管分配都向同一账本 charge，并在真实释放点 refund——arena/字符串在作用域退出或展开时释放并退还，RC 在最后一个强引用或弱引用生命周期结束时退还，own 在 `take`/drop 的实际消费点退还。因此长任务只需给出峰值而非历史总量；释放的额度会被后续分配复用。move、transfer 与跨作用域逃逸只转移归属，不重复收费；`memory.soft <= memory.hard` 在配置校验时检查。只有一条权威生效：附加共享账本时，各资源池自身的上限由账本统一裁定，不再做重复的池级检查；未附加账本的旧 API 才逐池检查。计费对象是已纳入逻辑计量的运行期分配：内联短字符串与 Program 常量池不计入，运行期分配的字符串才计入。超限在触发分配的指令位置返回 `Resource`，消息为 `shared memory budget exceeded`，detail 的 `dimension` 为 `Memory`，并给出 `requested`、`remaining` 与 `limit`；分配失败时账本与该资源池的用量都保持不变。软阈值在指令边界触发一次 `Memory` 维度的 `BudgetWarning`，宿主返回 `false` 即中止且当前申请未提交。**该错误不携带"哪个作用域超限"的归因信息**：detail 的 scope 固定为 run 级，宿主只能据内存维度与数量选择调大预算或终止，不能据此缩小某个作用域。旧 `run`/`run_with_limits`/`run_with_rc_limit`/`run_with_own_limit` 不附加共享账本，各自保持原有的独立逐池配额。
+- VM 活跃值槽预算由 `Budget.stack` 承载，计量指令边界上的 `operand_stack.len() + locals.len()`，默认 `run` 使用 1,000,000 个槽位。超限在栈增长或函数调用位置返回 `Resource`，消息为 `stack budget exceeded`。该逻辑计数不限制 Vec 保留容量、Rust 分配器开销、Program 常量、宿主输出缓冲或进程总内存。
 - 复合值存放在单次运行创建的 append-only arena 中，以经检查的 `u32` handle 访问。每个对象逻辑计费为 16 字节 header 加每个 `Value` 槽 16 字节；空容器仍计 header。Result 对象固定为 `[Int tag, Value payload]` 两个槽，`0` 表示 `Ok`、`1` 表示 `Err`；Option 对象同样固定为两个槽，`0` 表示 `None`、`1` 表示 `Some`，两者逻辑计费均为 48 字节。构造、深复制和 mutation 都先 preflight/stage，再原子 commit。默认 arena 逻辑上限为 64 MiB，`run_with_limits` 可调整；超限返回 `Resource`。该配额是逻辑估算，不等同于 Rust allocator RSS。
 - Ref/WeakRef 存放在独立 RC 堆中，不走 arena。slot 使用 `(generation << 32) | slot` 的 `u64` 句柄，pointee 类型存于 slot；强/弱计数使用单线程 `Cell<usize>`。live slot 逻辑计费 80 字节，dead slot 计费 16 字节，默认 RC 上限为 64 MiB，`run_with_rc_limit` 可独立调整；超限返回 `Resource`。RC 堆配额与 arena、字符串池和 VM 值槽配额分别计量。RC slot 承载 owned 树时，该树的逻辑字节也计入 RC 配额。
 - own 值存放在独立 own 堆中，聚合负载不进入 arena。slot 使用 generation-checked `u64` 句柄并记录 `TypeId`；标量/引用叶子计 8 字节，字符串计 16 字节 header 加 UTF-8 字节数，聚合节点计 16 字节 header 加子节点，slot 另计 32 字节 header。默认 own 上限为 64 MiB，`run_with_own_limit` 可独立调整；超限返回 `Resource`。own 配额与 arena、RC、字符串池和 VM 值槽配额分别计量。
@@ -269,16 +289,22 @@ CLI 参数错误写到标准错误并以退出码 2 结束；文件读取失败�
 
 ## 7. CLI 与测试
 
-- `runa run <file.rua>` 编译并执行源码入口；`runa run <file.ruac>` 解码并重新验证 V1、V2、V3、V4、V5、V6 或 V7 字节码后执行。`runa check <file.rua>` 完成模块解析、静态语义检查、字节码编译和验证，但不执行程序且不输出成功文本。`runa compile <input.rua> <output.ruac>` 编译源码及模块依赖并写出与程序能力匹配的 V1、V2、V3、V4、V5、V6 或 V7 字节码，不执行程序。
+- `runa run <file.rua>` 编译并执行源码入口；`runa run <file.ruac>` 解码并重新验证字节码后执行。`runa check <file.rua>` 完成模块解析、静态语义检查、字节码编译和验证，但不执行程序且不输出成功文本。`runa compile <input.rua> <output.ruac>` 编译源码及模块依赖并写出字节码，不执行程序。
 - `run` 接受 `.rua` 和 `.ruac`；`check` 仅接受 `.rua`；`compile` 要求 `.rua` 输入与 `.ruac` 输出。参数错误（包括用法错误和扩展名不符）写到标准错误并以退出码 2 结束。文件读取/写入失败写路径及操作系统错误并以失败退出，不包装为语言 `Error`。模块编译、字节码解码/验证及运行错误写输入路径、起始行列、`ErrorKind` 调试名称和消息到标准错误，失败退出；成功命令退出码为 0。CLI 不展示 Span 结束位置或源码行。
 - Rust 测试通过 `cargo test` 运行，包含语言 API、虚拟机、验证器和 CLI 集成测试；当前没有 `.rua` 语言级测试框架。
-- 内存验证使用 nightly Miri 运行库测试；`fuzz/` 提供 libFuzzer 字节码目标，种子覆盖 V1、V2、V3、V4、V5、V6、V7 和恶意函数计数。`cargo test` 同时保留确定性字节码模糊 smoke；在 Miri 下该 smoke 自动降低迭代次数，使 `cargo miri test` 可以完整执行。
+- 内存验证使用 nightly Miri 运行库测试；`fuzz/` 提供 libFuzzer 字节码目标，种子覆盖各类合法能力组合和恶意函数计数。`cargo test` 同时保留确定性字节码模糊 smoke；在 Miri 下该 smoke 自动降低迭代次数，使 `cargo miri test` 可以完整执行。
 
 ## 8. 字节码格式
 
-`Program::to_bytes()` 和 `Program::from_bytes(bytes)` 提供版本化二进制格式 V1/V2/V3/V4/V5/V6/V7。文件以 `RUAC` 魔数和 little-endian `u16` 版本号开头；后续操作码编号及字段按显式格式编码，不依赖 Rust 类型内存布局。V1 保持标量语言格式与既有 golden bytes；数组、record、复合 mutation 和原生集合函数使用 V2，V2 额外携带类型表、record 布局、函数签名和局部类型元数据。Result 类型、Result 操作码和可选入口函数元数据使用 V3；V3 在 V2 类型元数据之后追加入口标记与函数索引，不改变 V1/V2 的编码、解码或 golden bytes。当 record mutation 路径超过 V2 的 4-bit/15 步编码，或字段索引达到 15 及以上时，编译器使用 V4：V4 在类型元数据之后持久化一个扩展 mutation 路径侧表，每条路径是若干 `u32`（`u32::MAX` 表示数组索引投影，其余值为 record 字段索引），指令通过 `path_id`/`path_len` 引用该表；V4 保留全部 V3 能力。Ref/WeakRef/Option 类型标签、引用与 Option 操作码、`Pop` 和 `DropSlot` 仅允许 V5；V5 保留全部 V4 能力并启用引用所有权跟踪。own 类型元数据、`OwnNew`/`OwnMove`/`OwnClone`/`OwnIndex`/`OwnField` 操作码仅允许 V6；V6 保留全部 V5 能力，并在 V5 入口标记之后追加 local/function own 元数据尾段。V7 在 V6 own 尾段之后追加函数值类型、闭包模板种类和 capture 元数据，并新增 FunctionRef/MakeClosure/CallIndirect 操作码；V1/V2/V3/V4/V5/V6 的编码、解码和 golden bytes 保持不变。源码位置的行列被保留，源码 Span 和源码哈希不存储。
+`Program::to_bytes()` 和 `Program::from_bytes(bytes)` 使用单一二进制格式，没有版本阶梯。文件以 `RUAC` 魔数、1 字节格式代号（`FORMAT_MAJOR`）和 little-endian `u64` feature mask 开头；后续操作码编号及字段按显式格式编码，不依赖 Rust 类型内存布局。
 
-编码前与解码后都会调用字节码 verifier。解码拒绝未知魔数/版本/操作码、截断字段、非法布尔值或 UTF-8、尾随数据，以及超过实现资源上限的文件、条目、字符串和源码位置（行列分量上限为 1,000,000）。V1 解码器拒绝所有 V2/V3/V4/V5/V6/V7 操作码；V2 解码器拒绝 Result 类型标签、V3/V4/V5/V6/V7 操作码和入口元数据；V3 解码器拒绝 V4/V5/V6/V7 操作码和扩展 mutation 路径侧表；V4 解码器拒绝 V5/V6/V7 类型标签与操作码；V5 解码器拒绝 V6/V7 操作码与元数据尾段；V6 解码器拒绝 V7 Fn 类型标签、闭包操作码和尾段；V2/V3/V4/V5/V6/V7 解码后必须通过 typed verifier，V5/V6/V7 还验证类型图无环且深度不超过 256。格式版本不匹配时必须拒绝；改变不兼容的字段布局或操作码含义时需提升版本。V1 不保证不同编译器版本生成字节完全一致；CLI 可用 `compile` 生成并用 `run` 加载 `.ruac`，每次加载都会重新验证。
+格式代号标记"机器码布线的换代"——指令布局、段序或字宽的互不兼容变更，此时旧文件无法再被读取。新增能力不是换代，而是置位一个 feature bit：旧文件不改写、新读者若无对应位则拒绝，版本号没有需要提升的东西。目前唯一的能力位是 `NATIVE_CALL`（原生函数经统一的 `NativeCall(fn_id, argc)` 指令调用，而不是每种原生一个指令）。因此"某能力从 V5 才开始有"这类说法在本语言中不存在，能力只由 feature bit 描述。
+
+所有源码能力在同一个格式中共存：类型表、record 布局、函数签名与局部类型元数据、扩展 mutation 路径侧表（每条路径是若干 `u32`：`u32::MAX` 表示数组索引投影，其余值为 record 字段索引，指令通过 `path_id`/`path_len` 引用），Result/Option/Ref/WeakRef 类型标签与操作码，own 元数据尾段，以及函数值、闭包模板种类和 capture 元数据。源码位置的行列被保留，源码 Span 和源码哈希不存储。
+
+`.ruac` 的定位是"已通过验证的字节码"，不是"源码缓存"。因此只保留行列用于把运行时错误指回源码行，不存储源码 Span 与源码哈希：携带哈希会让 `.ruac` 显得可以检测源码是否变化，但那需要比对完整源码、并把字节码文件变成带缓存失效逻辑的构建产物，超出本格式的职责。想校验产物与源码是否一致，由宿主或构建工具在格式之外完成。
+
+编码前与解码后都会调用字节码 verifier。解码拒绝未知魔数、未知格式代号、不支持的 feature bit、未知操作码、截断字段、非法布尔值或 UTF-8、尾随数据，以及超过实现资源上限的文件、条目、字符串和源码位置（行列分量上限为 1,000,000）。解码后必须通过 typed verifier，且类型图无环、深度不超过 256；region budget 摘要须与代码推导一致，或整体为零表示未优化。格式代号不匹配时必须拒绝；当某个 feature bit 是读取该文件所必需的而读者不认识它时，拒绝并指出缺的是哪个能力。CLI 可用 `compile` 生成并用 `run` 加载 `.ruac`，每次加载都会重新验证。
 
 ## 9. 当前未实现
 

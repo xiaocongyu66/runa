@@ -4,6 +4,7 @@ use super::state::{
 };
 use crate::Error;
 use crate::semantic::{TypeDesc, TypeId};
+use crate::vm::native::NativeResult;
 
 use super::functions::step_function;
 use super::references::step_reference;
@@ -67,12 +68,9 @@ pub(crate) enum TypedOp {
         field: usize,
     },
     DeepEq,
-    NativeLength,
-    NativeSlice {
-        type_id: usize,
-    },
-    NativeJoin,
-    NativeSplit {
+    NativeCall {
+        native_id: usize,
+        argc: usize,
         type_id: usize,
     },
     Mutate {
@@ -181,7 +179,6 @@ pub(super) fn step(
     region: &Region,
 ) -> Result<Vec<(usize, FrameState)>, Error> {
     let StepContext {
-        version,
         constant_count,
         functions,
         signatures,
@@ -380,53 +377,49 @@ pub(super) fn step(
                 .ok_or_else(|| invalid("record field index out of bounds"))?;
             push(state, field_ty);
         }
-        TypedOp::NativeLength => {
-            let value = pop_unowned(state)?;
-            if value.ty != TypeId(2)
-                && !matches!(types.get(value.ty.0 as usize), Some(TypeDesc::Array(_)))
-            {
-                return Err(invalid("native length requires String or Array"));
+        TypedOp::NativeCall {
+            native_id,
+            argc,
+            type_id,
+        } => {
+            let Some((params, result)) = crate::vm::native::native_signature(native_id) else {
+                return Err(invalid("unknown native function id"));
+            };
+            if params.len() != argc {
+                return Err(invalid("native arity mismatch"));
             }
-            push(state, int);
-        }
-        TypedOp::NativeSlice { type_id } => {
-            pop(state, int)?;
-            pop(state, int)?;
-            let value = pop_unowned(state)?;
-            let result = TypeId(
+            // Popped in reverse order: the last parameter is on top of the stack.
+            let mut operands = Vec::new();
+            for param in params.iter().rev() {
+                let operand = pop_unowned(state)?;
+                if !param.accepts(operand.ty, context.types) {
+                    return Err(invalid("native argument type mismatch"));
+                }
+                operands.push(operand.ty);
+            }
+            operands.reverse();
+            let named = TypeId(
                 u32::try_from(type_id)
-                    .map_err(|_| invalid("native slice type id out of bounds"))?,
+                    .map_err(|_| invalid("native result type id out of bounds"))?,
             );
-            if result != value.ty
-                || (result != TypeId(2) && !matches!(types.get(type_id), Some(TypeDesc::Array(_))))
-            {
-                return Err(invalid("native slice type mismatch"));
-            }
-            push(state, result);
-        }
-        TypedOp::NativeJoin => {
-            pop(state, TypeId(2))?;
-            let values = pop_unowned(state)?;
-            if !matches!(
-                types.get(values.ty.0 as usize),
-                Some(TypeDesc::Array(element)) if *element == TypeId(2)
-            ) {
-                return Err(invalid("native join requires [String]"));
-            }
-            push(state, TypeId(2));
-        }
-        TypedOp::NativeSplit { type_id } => {
-            pop(state, TypeId(2))?;
-            pop(state, TypeId(2))?;
-            let result = TypeId(
-                u32::try_from(type_id)
-                    .map_err(|_| invalid("native split type id out of bounds"))?,
-            );
-            if !matches!(
-                types.get(type_id),
-                Some(TypeDesc::Array(element)) if *element == TypeId(2)
-            ) {
-                return Err(invalid("native split result must be [String]"));
+            let result = match result {
+                NativeResult::Fixed(ty) => ty,
+                NativeResult::Operand(index) => match operands.get(index) {
+                    Some(ty) => *ty,
+                    None => return Err(invalid("native result operand out of bounds")),
+                },
+                NativeResult::CallTypeShape(shape) => {
+                    if context.types.get(named.0 as usize) != Some(&shape) {
+                        return Err(invalid("native result type shape mismatch"));
+                    }
+                    named
+                }
+            };
+            // The instruction names a result type too, and it must agree with
+            // what the native actually returns, or a caller could read the
+            // result as a different type than the verifier proved.
+            if named != result {
+                return Err(invalid("native result type disagrees with signature"));
             }
             push(state, result);
         }
@@ -575,7 +568,6 @@ pub(super) fn step(
             push(state, payload);
         }
         TypedOp::OwnNew { type_id } => {
-            require_v6(context.version)?;
             let ty =
                 TypeId(u32::try_from(type_id).map_err(|_| invalid("owned type id out of bounds"))?);
             if ty.0 as usize >= types.len() {
@@ -587,7 +579,6 @@ pub(super) fn step(
                 .push(super::state::StackValue { ty, owned: true });
         }
         TypedOp::OwnMove(slot) | TypedOp::OwnClone(slot) => {
-            require_v6(context.version)?;
             if region.local_owns.get(slot) != Some(&true) {
                 return Err(invalid("ownership operation requires an owned local"));
             }
@@ -606,7 +597,6 @@ pub(super) fn step(
             }
         }
         TypedOp::OwnIndex(slot) => {
-            require_v6(context.version)?;
             if region.local_owns.get(slot) != Some(&true) {
                 return Err(invalid("ownership operation requires an owned local"));
             }
@@ -624,7 +614,6 @@ pub(super) fn step(
             push(state, *element);
         }
         TypedOp::OwnField { slot, field } => {
-            require_v6(context.version)?;
             if region.local_owns.get(slot) != Some(&true) {
                 return Err(invalid("ownership operation requires an owned local"));
             }
@@ -650,9 +639,6 @@ pub(super) fn step(
             local_base,
             local_slots,
         } => {
-            if version != crate::bytecode::V8 {
-                return Err(invalid("scope operations require V8"));
-            }
             if local_base
                 .checked_add(local_slots)
                 .is_none_or(|end| end > state.locals.len())
@@ -672,9 +658,6 @@ pub(super) fn step(
             });
         }
         TypedOp::ExitScope { scope_id } => {
-            if version != crate::bytecode::V8 {
-                return Err(invalid("scope operations require V8"));
-            }
             let scope = state
                 .scopes
                 .pop()
@@ -688,9 +671,6 @@ pub(super) fn step(
                 .ok_or_else(|| invalid("scope local slot accounting underflow"))?;
         }
         TypedOp::UnwindScopes { target_depth } => {
-            if version != crate::bytecode::V8 {
-                return Err(invalid("scope operations require V8"));
-            }
             if target_depth > state.scopes.len() {
                 return Err(invalid("scope unwind target is not an ancestor"));
             }
@@ -788,10 +768,9 @@ pub(super) fn step(
             ]);
         }
         TypedOp::Call { function, argc } => {
-            if version >= crate::bytecode::V7
-                && signatures
-                    .get(function)
-                    .is_some_and(|signature| signature.is_closure && !signature.captures.is_empty())
+            if signatures
+                .get(function)
+                .is_some_and(|signature| signature.is_closure && !signature.captures.is_empty())
             {
                 return Err(invalid("direct call of a capturing closure template"));
             }
@@ -848,15 +827,4 @@ pub(super) fn step(
         .into_iter()
         .map(|target| (target, state.clone()))
         .collect())
-}
-
-fn require_v6(version: u16) -> Result<(), Error> {
-    if matches!(
-        version,
-        crate::bytecode::V6 | crate::bytecode::V7 | crate::bytecode::V8
-    ) {
-        Ok(())
-    } else {
-        Err(invalid("ownership operations require V6"))
-    }
 }

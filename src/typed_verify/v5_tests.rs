@@ -19,7 +19,6 @@ fn reference_types() -> Vec<TypeDesc> {
 
 fn check_refs(ops: &[TypedOp], local_count: usize, local_types: &[TypeId]) -> Result<(), Error> {
     verify(VerifyInput {
-        version: crate::bytecode::V5,
         ops,
         types: &reference_types(),
         constant_count: 0,

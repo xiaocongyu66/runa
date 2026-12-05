@@ -12,7 +12,6 @@ fn check_v6(
     signatures: &[FunctionTypeInfo],
 ) -> Result<(), Error> {
     verify(VerifyInput {
-        version: crate::bytecode::V6,
         ops,
         types: &scalar_types(),
         constant_count: 0,
@@ -28,15 +27,14 @@ fn check_v6(
 }
 
 #[test]
-fn v6_ownership_operations_are_version_and_metadata_gated() {
+fn own_operations_require_well_formed_ownership_metadata() {
     let ops = [TypedOp::Int, TypedOp::OwnNew { type_id: 0 }, TypedOp::Halt];
     assert!(check_v6(&ops, &[], &[], &[], &[]).is_err()); // owned main result
-    let mut old = ops;
-    old[2] = TypedOp::Pop;
+    let mut without_own = ops;
+    without_own[2] = TypedOp::Pop;
     assert!(
         verify(VerifyInput {
-            version: crate::bytecode::V5,
-            ops: &old,
+            ops: &without_own,
             types: &scalar_types(),
             constant_count: 0,
             local_count: 0,

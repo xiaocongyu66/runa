@@ -41,7 +41,7 @@ fn program(
         positions.push(position);
     }
     Program {
-        version: crate::bytecode::V7,
+        features: crate::bytecode::features::SUPPORTED,
         code: bare_code,
         positions,
         constants: Vec::new(),

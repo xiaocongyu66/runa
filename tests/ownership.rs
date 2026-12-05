@@ -13,9 +13,9 @@ fn assert_type_error(source: &str, message: &str) {
     assert!(error.message.contains(message), "{source}: {error}");
 }
 
-fn version(source: &str) -> u16 {
+fn format_major(source: &str) -> u16 {
     let bytes = compile_legacy(source).unwrap().to_bytes().unwrap();
-    u16::from_le_bytes([bytes[4], bytes[5]])
+    bytes[4] as u16
 }
 
 #[test]
@@ -361,11 +361,12 @@ fn own_modifier_is_rejected_outside_binding_parameter_and_return_positions() {
 }
 
 #[test]
-fn ownership_bytecode_uses_v6_and_roundtrips() {
+fn ownership_bytecode_round_trips_and_runs() {
+    // One format now, so every source shape encodes identically regardless of
+    // which capabilities it happens to use.
     let source = "let own source = [10, 11]\nprint(source[1])";
+    assert_eq!(format_major(source), 1);
     let program = compile_legacy(source).unwrap();
-    assert_eq!(version(source), 6);
-    assert_eq!(version("fn f(own value: Int) -> Int { return 0 }"), 6);
     let bytes = program.to_bytes().unwrap();
     let decoded = Program::from_bytes(&bytes).unwrap();
     assert_eq!(decoded.to_bytes().unwrap(), bytes);
@@ -375,14 +376,20 @@ fn ownership_bytecode_uses_v6_and_roundtrips() {
 }
 
 #[test]
-fn non_ownership_code_keeps_its_original_bytecode_version() {
-    for (source, expected) in [
-        ("print(1)", 1),
-        ("let own = 1\nprint(own)", 1),
-        ("let values = [1]\nprint(values[0])", 2),
-        ("let value: Result<Int, String> = Ok(1)\nprint(value)", 3),
-        ("let cell = ref(1)\nprint(cell.get())", 5),
+fn every_capability_uses_the_same_format() {
+    // Previously each capability moved the format generation, so these sources
+    // claimed different versions. They only differ by feature bits now.
+    for source in [
+        "print(1)",
+        "let own source = [1, 2]\nlet own moved = source\nprint(moved[1])",
+        "let values = [1]\nprint(values[0])",
+        "let value: Result<Int, String> = Ok(1)\nprint(value)",
+        "let cell = ref(1)\nprint(cell.get())",
+        "fn take(own value: [Int]) -> Int { return 0 }\nlet own source = [7]\nprint(take(source))",
     ] {
-        assert_eq!(version(source), expected, "{source}");
+        assert_eq!(format_major(source), 1, "{source}");
+        let program = compile(source).unwrap();
+        let decoded = Program::from_bytes(&program.to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.to_bytes().unwrap(), program.to_bytes().unwrap());
     }
 }

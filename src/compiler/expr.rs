@@ -42,35 +42,25 @@ impl Compiler {
                     self.expression(arg)?;
                 }
                 if let Some(native) = self.resolved.native_calls.get(node_id).copied() {
+                    if let Some(id) = native.native_id() {
+                        // `type_id` is the result type of this specific call,
+                        // needed by natives whose result depends on the operand.
+                        let type_id = self
+                            .resolved
+                            .expr_types
+                            .get(node_id)
+                            .copied()
+                            .unwrap_or(crate::semantic::TypeId(2));
+                        self.code.push(Instruction::NativeCall(
+                            id,
+                            args.len(),
+                            type_id.0 as usize,
+                            span.position,
+                        ));
+                        return Ok(());
+                    }
                     let instruction = match native {
-                        NativeFunction::Length => Instruction::NativeLength(span.position),
-                        NativeFunction::Slice => {
-                            let type_id =
-                                self.resolved.expr_types.get(node_id).copied().ok_or_else(
-                                    || {
-                                        Error::at_span(
-                                            crate::ErrorKind::Compile,
-                                            *span,
-                                            "missing native slice result type",
-                                        )
-                                    },
-                                )?;
-                            Instruction::NativeSlice(type_id.0 as usize, span.position)
-                        }
-                        NativeFunction::Join => Instruction::NativeJoin(span.position),
-                        NativeFunction::Split => {
-                            let type_id =
-                                self.resolved.expr_types.get(node_id).copied().ok_or_else(
-                                    || {
-                                        Error::at_span(
-                                            crate::ErrorKind::Compile,
-                                            *span,
-                                            "missing native split result type",
-                                        )
-                                    },
-                                )?;
-                            Instruction::NativeSplit(type_id.0 as usize, span.position)
-                        }
+                        // Everything with a native id already emitted above.
                         NativeFunction::Ok | NativeFunction::Err => {
                             let type_id =
                                 self.resolved.expr_types.get(node_id).copied().ok_or_else(
@@ -122,6 +112,14 @@ impl Compiler {
                                 _ => unreachable!(),
                             }
                         }
+                        // These keep their own dedicated opcode; the ones above
+                        // this match already went out as NativeCall.
+                        NativeFunction::Length
+                        | NativeFunction::Slice
+                        | NativeFunction::Join
+                        | NativeFunction::Split
+                        | NativeFunction::Concat
+                        | NativeFunction::ToStr => unreachable!("emitted as NativeCall above"),
                     };
                     self.code.push(instruction);
                 } else {

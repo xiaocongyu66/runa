@@ -1,41 +1,61 @@
 #[allow(dead_code)]
 mod common;
 
-use runa::{ErrorKind, Position, compile, run};
+use runa::{Budget, BudgetPool, ErrorKind, Position, compile, run, run_with_budget};
 
 use common::{FailingWriter, execute};
+
+/// Runs with only the stack (value-slot) budget constrained, matching what the
+/// removed `run_with_value_slot_limit` used to express.
+fn run_with_slot_budget(
+    program: &runa::Program,
+    output: &mut Vec<u8>,
+    instruction_limit: u64,
+    slot_limit: u64,
+) -> Result<(), runa::Error> {
+    let mut budget = Budget::embedded();
+    budget.instructions = BudgetPool {
+        soft: instruction_limit,
+        hard: instruction_limit,
+    };
+    budget.stack = BudgetPool {
+        soft: slot_limit,
+        hard: slot_limit,
+    };
+    run_with_budget(program, output, &budget, &mut |_| true).map(|_| ())
+}
 
 #[test]
 fn vm_value_slot_budget_checks_initial_locals_calls_and_operand_growth() {
     let program = compile("let first = 1\nlet second = 2\nprint(first + second)").unwrap();
     let mut output = Vec::new();
-    runa::run_with_value_slot_limit(&program, &mut output, 100, 4).unwrap();
+    run_with_slot_budget(&program, &mut output, 100, 4).unwrap();
     assert_eq!(output, b"3\n");
-    let error = runa::run_with_value_slot_limit(&program, &mut Vec::new(), 100, 3).unwrap_err();
+    let error = run_with_slot_budget(&program, &mut Vec::new(), 100, 3).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Resource);
     assert_eq!(error.position(), Position { line: 1, column: 1 });
 
     let expression = compile("print(1 + 2)").unwrap();
-    let error = runa::run_with_value_slot_limit(&expression, &mut Vec::new(), 100, 1).unwrap_err();
+    let error = run_with_slot_budget(&expression, &mut Vec::new(), 100, 1).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Resource);
     assert_eq!(error.position(), Position { line: 1, column: 1 });
     let mut output = Vec::new();
-    runa::run_with_value_slot_limit(&expression, &mut output, 100, 2).unwrap();
+    run_with_slot_budget(&expression, &mut output, 100, 2).unwrap();
     assert_eq!(output, b"3\n");
 
     let function = compile(
         "fn add(a: Int, b: Int) -> Int { let temp = a; return temp + b }\nprint(add(2, 3))",
     )
     .unwrap();
-    let error = runa::run_with_value_slot_limit(&function, &mut Vec::new(), 100, 2).unwrap_err();
+    let error = run_with_slot_budget(&function, &mut Vec::new(), 100, 2).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Resource);
     assert_eq!(error.position(), Position { line: 2, column: 7 });
     let mut output = Vec::new();
-    runa::run_with_value_slot_limit(&function, &mut output, 100, 5).unwrap();
+    run_with_slot_budget(&function, &mut output, 100, 5).unwrap();
     assert_eq!(output, b"5\n");
 
     let mut output = Vec::new();
-    runa::run_with_value_slot_limit(&function, &mut output, 100, 5).unwrap();
+    run_with_slot_budget(&function, &mut output, 100, 5).unwrap();
     assert_eq!(output, b"5\n");
 }
 #[test]

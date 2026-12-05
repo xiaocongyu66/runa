@@ -48,7 +48,6 @@ pub(super) struct Region {
 
 #[derive(Clone, Copy)]
 pub(super) struct StepContext<'a> {
-    pub(super) version: u16,
     pub(super) constant_count: usize,
     pub(super) functions: &'a [FunctionInfo],
     pub(super) signatures: &'a [FunctionTypeInfo],

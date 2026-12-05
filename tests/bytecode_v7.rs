@@ -1,13 +1,5 @@
 use runa::Program;
 
-const V1: u16 = 1;
-const V2: u16 = 2;
-const V3: u16 = 3;
-const V4: u16 = 4;
-const V5: u16 = 5;
-const V6: u16 = 6;
-const V7: u16 = 7;
-
 fn word(value: usize) -> Vec<u8> {
     (value as u64).to_le_bytes().to_vec()
 }
@@ -105,7 +97,6 @@ impl Signature {
 
 #[derive(Clone)]
 struct Fixture {
-    version: u16,
     code: Vec<Vec<u8>>,
     locals: usize,
     local_types: Vec<usize>,
@@ -114,14 +105,15 @@ struct Fixture {
     function_ranges: Vec<(usize, usize)>,
     types: Vec<Vec<u8>>,
     records: Vec<Vec<u8>>,
+    region_locals: Vec<usize>,
 }
 
 impl Fixture {
     fn new(code: Vec<Vec<u8>>, locals: usize) -> Self {
         Self {
-            version: V7,
             code,
             locals,
+            region_locals: Vec::new(),
             local_types: vec![0; locals],
             local_owns: vec![false; locals],
             signatures: Vec::new(),
@@ -156,14 +148,16 @@ impl Fixture {
 
     fn bytes(&self) -> Vec<u8> {
         let mut bytes = b"RUAC".to_vec();
-        bytes.extend(self.version.to_le_bytes());
+        bytes.push(1); // format major
+        bytes.extend(word(0)); // feature bitmask
         bytes.extend(word(self.code.len()));
         bytes.extend(word(0)); // constants
         bytes.extend(word(self.locals));
-        bytes.extend(word(self.signatures.len()));
+        bytes.extend(word(self.function_ranges.len()));
         for instruction in &self.code {
             bytes.extend(instruction);
         }
+        // functions: id, entry, end, param count, local count
         for (id, (entry, end)) in self.function_ranges.iter().enumerate() {
             bytes.extend(word(id));
             bytes.extend(word(*entry));
@@ -172,57 +166,79 @@ impl Fixture {
             bytes.extend(word(signature.params.len()));
             bytes.extend(word(signature.locals.len()));
         }
-        if self.version >= V2 {
-            bytes.extend(word(self.types.len()));
-            for ty in &self.types {
-                bytes.extend(ty);
+        // type table
+        bytes.extend(word(self.types.len()));
+        for ty in &self.types {
+            bytes.extend(ty);
+        }
+        // records
+        bytes.extend(word(self.records.len()));
+        for record in &self.records {
+            bytes.extend(record);
+        }
+        // function signatures: params, result, locals (type ids)
+        bytes.extend(word(self.signatures.len()));
+        for signature in &self.signatures {
+            bytes.extend(word(signature.params.len()));
+            for ty in &signature.params {
+                bytes.extend(word(*ty));
             }
-            bytes.extend(word(self.records.len()));
-            for record in &self.records {
-                bytes.extend(record);
-            }
-            bytes.extend(word(self.signatures.len()));
-            for signature in &self.signatures {
-                bytes.extend(word(signature.params.len()));
-                for ty in &signature.params {
-                    bytes.extend(word(*ty));
-                }
-                bytes.extend(word(signature.result));
-                bytes.extend(word(signature.locals.len()));
-                for ty in &signature.locals {
-                    bytes.extend(word(*ty));
-                }
-            }
-            bytes.extend(word(self.local_types.len()));
-            for ty in &self.local_types {
+            bytes.extend(word(signature.result));
+            bytes.extend(word(signature.locals.len()));
+            for ty in &signature.locals {
                 bytes.extend(word(*ty));
             }
         }
-        if self.version >= V4 {
-            bytes.extend(word(0)); // mutation paths
+        // main locals (type ids)
+        bytes.extend(word(self.local_types.len()));
+        for ty in &self.local_types {
+            bytes.extend(word(*ty));
         }
-        if self.version >= V3 {
-            bytes.push(0); // no entry function
+        // mutation paths
+        bytes.extend(word(0));
+        // no entry function
+        bytes.push(0);
+        // own metadata
+        bytes.extend(word(self.local_owns.len()));
+        for own in &self.local_owns {
+            bytes.push(u8::from(*own));
         }
-        if self.version >= V6 {
-            bytes.extend(word(self.local_owns.len()));
-            for own in &self.local_owns {
+        for signature in &self.signatures {
+            bytes.push(u8::from(signature.result_own));
+            bytes.extend(word(signature.param_owns.len()));
+            for own in &signature.param_owns {
                 bytes.push(u8::from(*own));
             }
-            for signature in &self.signatures {
-                bytes.push(u8::from(signature.result_own));
-                bytes.extend(word(signature.param_owns.len()));
-                for own in &signature.param_owns {
-                    bytes.push(u8::from(*own));
-                }
-                bytes.extend(word(signature.local_owns.len()));
-                for own in &signature.local_owns {
-                    bytes.push(u8::from(*own));
-                }
+            bytes.extend(word(signature.local_owns.len()));
+            for own in &signature.local_owns {
+                bytes.push(u8::from(*own));
             }
         }
-        if self.version >= V7 {
-            bytes.extend(self.function_tail());
+        // function metadata: value type, closure flag, captures
+        for signature in &self.signatures {
+            bytes.extend(word(signature.value_type));
+            bytes.push(u8::from(signature.is_closure));
+            bytes.extend(word(signature.captures.len()));
+            for capture in &signature.captures {
+                bytes.extend(word(capture.ty));
+                bytes.push(u8::from(capture.own));
+                bytes.extend(word(capture.slot));
+            }
+        }
+        // region budget summaries, one per region, main first
+        let regions = if self.region_locals.is_empty() {
+            std::iter::once(self.locals)
+                .chain(self.signatures.iter().map(|s| s.locals.len()))
+                .collect::<Vec<_>>()
+        } else {
+            self.region_locals.clone()
+        };
+        bytes.extend(word(regions.len()));
+        for _ in &regions {
+            bytes.extend(word(0));
+            bytes.extend(word(0));
+            bytes.extend(word(0));
+            bytes.extend(word(0));
         }
         bytes
     }
@@ -312,7 +328,8 @@ fn v7_round_trip_preserves_function_values_and_closure_metadata() {
         composite,
     ] {
         let bytes = fixture.bytes();
-        assert_eq!(&bytes[4..6], &V7.to_le_bytes());
+        assert_eq!(&bytes[..4], b"RUAC");
+        assert_eq!(bytes[4], 1);
         let program = fixture.decode().unwrap();
         assert_eq!(program.to_bytes().unwrap(), bytes);
     }
@@ -484,34 +501,34 @@ fn v7_rejects_cross_region_jumps() {
 }
 
 #[test]
-fn old_versions_reject_v7_types_opcodes_and_tail() {
-    for version in [V1, V2, V3, V4, V5, V6] {
-        let mut fixture = top_level_fixture();
-        fixture.version = version;
-        let mut with_tail = fixture.bytes();
-        with_tail.extend(fixture.function_tail());
-        assert!(
-            Program::from_bytes(&with_tail).is_err(),
-            "V{version} accepted V7 tail"
-        );
-        let mut typed = top_level_fixture();
-        typed.version = version;
-        typed.signatures.clear();
-        typed.function_ranges.clear();
-        typed.code = vec![halt()];
-        typed.locals = 0;
-        typed.local_types.clear();
-        typed.local_owns.clear();
-        if version != V1 {
-            assert!(typed.decode().is_err(), "V{version} accepted Fn tag");
-        }
-        typed.types.truncate(3);
-        for (tag, operands) in [(60, &[0][..]), (61, &[0, 0][..]), (62, &[3, 0][..])] {
-            let mut old = typed.clone();
-            old.code = vec![positioned(tag, operands), halt()];
-            assert!(old.decode().is_err(), "V{version} accepted opcode {tag}");
-        }
+fn closure_and_function_tail_must_be_well_formed() {
+    // A function tail that disagrees with the function count is rejected,
+    // rather than being read as some other section.
+    let fixture = top_level_fixture();
+    let mut bytes = fixture.bytes();
+    bytes.extend(word(u64::MAX as usize));
+    assert!(Program::from_bytes(&bytes).is_err());
+
+    // The closure-capture count is bounded by the locals a function actually
+    // has, so a larger count is caught at decode.
+    let mut typed = top_level_fixture();
+    typed.signatures.clear();
+    typed.function_ranges.clear();
+    typed.code = vec![halt()];
+    typed.locals = 0;
+    typed.local_types.clear();
+    typed.local_owns.clear();
+    let mut bytes = typed.bytes();
+    bytes.extend(word(0)); // mutation paths
+    bytes.push(0); // no entry function
+    bytes.extend(word(0)); // local owns
+    bytes.extend(word(1)); // one region budget summary
+    for _ in 0..4 {
+        bytes.extend(word(0));
     }
+    // A second summary where only one region exists.
+    bytes.extend(word(u64::MAX as usize));
+    assert!(Program::from_bytes(&bytes).is_err());
 }
 
 #[test]

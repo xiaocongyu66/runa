@@ -477,7 +477,7 @@ mod adversarial_tests {
 
     fn ref_program() -> Program {
         Program {
-            version: 6,
+            features: crate::bytecode::features::SUPPORTED,
             code: Vec::new(),
             positions: Vec::new(),
             constants: Vec::new(),

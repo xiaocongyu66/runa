@@ -1,7 +1,116 @@
 use super::aggregate::clone_value;
 use super::value::{StringPool, Value, arena_err, err, resource_err, string_text};
 use crate::arena::Arena;
+use crate::semantic::{TypeDesc, TypeId};
 use crate::{Error, Position, Program};
+
+/// One reachable native function, reached by a stable id from `NativeCall`.
+///
+/// The id numbering is the wire contract: a `.ruac` file carries the id, so an
+/// existing id must never change meaning. Append at the end for a new native.
+pub(crate) mod native_id {
+    pub const LENGTH: usize = 0;
+    pub const SLICE: usize = 1;
+    pub const JOIN: usize = 2;
+    pub const SPLIT: usize = 3;
+    pub const CONCAT: usize = 4;
+    pub const TO_STR: usize = 5;
+}
+
+/// Parameter and result types for each native id.
+///
+/// The verifier reads this to type-check `NativeCall` with the same precision a
+/// dedicated opcode would give, and adding a native is appending one row rather
+/// than bumping the bytecode format.
+///
+/// For `NativeParam::ResultOfOperand(0)` the result type comes from the call's
+/// own `type_id` and must be structurally consistent with that operand, which is
+/// how natives like `slice` return the element type of whatever they were given.
+pub(crate) fn native_signature(native_id: usize) -> Option<(Vec<NativeParam>, NativeResult)> {
+    let int = TypeId(0);
+    let bool = TypeId(1);
+    let string = TypeId(2);
+    let signature = match native_id {
+        native_id::LENGTH => (
+            vec![NativeParam::AnyOf(vec![
+                NativeParam::Exact(string),
+                NativeParam::AnyArray,
+            ])],
+            NativeResult::Fixed(int),
+        ),
+        native_id::SLICE => (
+            vec![
+                NativeParam::AnyOf(vec![NativeParam::Exact(string), NativeParam::AnyArray]),
+                NativeParam::Exact(int),
+                NativeParam::Exact(int),
+            ],
+            NativeResult::Operand(0),
+        ),
+        native_id::JOIN => (
+            vec![
+                NativeParam::Shape(TypeDesc::Array(string)),
+                NativeParam::Exact(string),
+            ],
+            NativeResult::Fixed(string),
+        ),
+        native_id::SPLIT => (
+            vec![NativeParam::Exact(string), NativeParam::Exact(string)],
+            // The caller names the [String] it wants back, and must actually
+            // name an array of String.
+            NativeResult::CallTypeShape(TypeDesc::Array(string)),
+        ),
+        native_id::CONCAT => (
+            vec![NativeParam::Exact(string), NativeParam::Exact(string)],
+            NativeResult::Fixed(string),
+        ),
+        native_id::TO_STR => (
+            vec![NativeParam::AnyOf(vec![
+                NativeParam::Exact(int),
+                NativeParam::Exact(bool),
+            ])],
+            NativeResult::Fixed(string),
+        ),
+        _ => return None,
+    };
+    Some((signature.0, signature.1))
+}
+
+/// How a native's result type is determined.
+pub(crate) enum NativeResult {
+    /// Always this type id.
+    Fixed(TypeId),
+    /// Result is whatever type the operand at this index already has.
+    Operand(usize),
+    /// The caller names it, but it must match this shape.
+    CallTypeShape(TypeDesc),
+}
+
+/// How one parameter position accepts a static type.
+pub(crate) enum NativeParam {
+    /// The operand must be exactly this type id.
+    Exact(TypeId),
+    /// A concrete shape, such as `[String]`, that must match the operand's own
+    /// structural description.
+    Shape(TypeDesc),
+    /// An array of any element type.
+    AnyArray,
+    /// Any one of these types.
+    AnyOf(Vec<NativeParam>),
+}
+
+impl NativeParam {
+    /// Whether the operand's static type satisfies this parameter.
+    pub(crate) fn accepts(&self, operand: crate::semantic::TypeId, types: &[TypeDesc]) -> bool {
+        match self {
+            Self::Exact(ty) => operand == *ty,
+            Self::Shape(desc) => types.get(operand.0 as usize) == Some(desc),
+            Self::AnyArray => {
+                matches!(types.get(operand.0 as usize), Some(TypeDesc::Array(_)))
+            }
+            Self::AnyOf(allowed) => allowed.iter().any(|entry| entry.accepts(operand, types)),
+        }
+    }
+}
 
 fn make_array(
     type_id: crate::semantic::TypeId,
@@ -211,4 +320,113 @@ pub(super) fn native_split(
         values.push(Value::Str(index));
     }
     make_array(result_type, values, arena, position)
+}
+
+pub(super) fn native_concat(
+    left: Value,
+    right: Value,
+    strings: &mut StringPool<'_>,
+    position: Position,
+) -> Result<Value, Error> {
+    let left = string_text(left, strings, position)?.into_owned();
+    let right = string_text(right, strings, position)?.into_owned();
+    let mut joined = String::with_capacity(
+        left.len()
+            .checked_add(right.len())
+            .ok_or_else(|| resource_err(position, "string concatenation length overflow"))?,
+    );
+    joined.push_str(&left);
+    joined.push_str(&right);
+    let index = strings.push(joined, position)?;
+    Ok(Value::Str(index))
+}
+
+pub(super) fn native_to_str(
+    value: Value,
+    strings: &mut StringPool<'_>,
+    position: Position,
+) -> Result<Value, Error> {
+    let text = match value {
+        Value::Int(v) => v.to_string(),
+        Value::Bool(v) => v.to_string(),
+        _ => return Err(err(position, "to_string requires Int or Bool")),
+    };
+    let index = strings.push(text, position)?;
+    Ok(Value::Str(index))
+}
+
+/// Runs the native the verifier typed for this call site.
+///
+/// The verifier already proved the operand types against `native_signature`, so
+/// the only thing left is to hand the operands to the right implementation in
+/// the order the signature lists them.
+pub(super) fn call_native(
+    native_id: usize,
+    args: &[Value],
+    type_id: usize,
+    program: &Program,
+    arena: &mut Arena<Value>,
+    strings: &mut StringPool<'_>,
+    position: Position,
+) -> Result<Value, Error> {
+    let arity_error = || err(position, "native argument count mismatch");
+    match native_id {
+        native_id::LENGTH => {
+            let [value] = args else {
+                return Err(arity_error());
+            };
+            native_length(*value, program, arena, strings, position)
+        }
+        native_id::SLICE => {
+            let [value, start, end] = args else {
+                return Err(arity_error());
+            };
+            native_slice(
+                *value,
+                (
+                    int_argument(*start, position)?,
+                    int_argument(*end, position)?,
+                ),
+                type_id,
+                program,
+                arena,
+                strings,
+                position,
+            )
+        }
+        native_id::JOIN => {
+            let [values, separator] = args else {
+                return Err(arity_error());
+            };
+            native_join(*values, *separator, program, arena, strings, position)
+        }
+        native_id::SPLIT => {
+            let [value, separator] = args else {
+                return Err(arity_error());
+            };
+            native_split(
+                *value, *separator, type_id, program, arena, strings, position,
+            )
+        }
+        native_id::CONCAT => {
+            let [left, right] = args else {
+                return Err(arity_error());
+            };
+            native_concat(*left, *right, strings, position)
+        }
+        native_id::TO_STR => {
+            let [value] = args else {
+                return Err(arity_error());
+            };
+            native_to_str(*value, strings, position)
+        }
+        _ => Err(err(position, "unknown native function id")),
+    }
+}
+
+fn int_argument(value: Value, position: Position) -> Result<i64, Error> {
+    match value {
+        Value::Int(n) => Ok(n),
+        _ => Err(err(position, "native expects an integer argument")),
+    }
 }

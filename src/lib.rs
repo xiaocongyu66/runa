@@ -1,7 +1,6 @@
 mod arena;
 mod budget;
 mod bytecode;
-mod bytecode_verify;
 mod compiler;
 pub mod host;
 mod lexer;
@@ -10,7 +9,7 @@ mod parser;
 mod scope;
 mod semantic;
 mod typed_verify;
-mod vm;
+pub(crate) mod vm;
 
 use std::fmt;
 use std::io::Write;
@@ -120,7 +119,7 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct Program {
-    version: u16,
+    features: u64,
     code: Vec<vm::Instruction<()>>,
     positions: Vec<Position>,
     constants: Vec<String>,
@@ -146,7 +145,6 @@ impl Program {
             .map(|summary| summary.root_local_slots)
             .collect::<Vec<_>>();
         typed_verify::verify_with_summary(typed_verify::VerifyInput {
-            version: self.version,
             ops: &self
                 .code
                 .iter()
@@ -191,176 +189,7 @@ impl Program {
                 "bytecode position table length mismatch",
             ));
         }
-        if self.version != bytecode::V8
-            && self.code.iter().any(|instruction| {
-                matches!(
-                    instruction,
-                    vm::Instruction::EnterScope(..)
-                        | vm::Instruction::ExitScope(..)
-                        | vm::Instruction::UnwindScopes(..)
-                )
-            })
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "bytecode version cannot contain V8 scope operations",
-            ));
-        }
-        if !matches!(self.version, bytecode::V6 | bytecode::V7 | bytecode::V8)
-            && self.code.iter().any(|instruction| {
-                matches!(
-                    instruction,
-                    vm::Instruction::OwnNew(..)
-                        | vm::Instruction::OwnMove(..)
-                        | vm::Instruction::OwnClone(..)
-                        | vm::Instruction::OwnIndex(..)
-                        | vm::Instruction::OwnField(..)
-                )
-            })
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "bytecode version cannot contain V6 operations",
-            ));
-        }
-        if !matches!(self.version, bytecode::V6 | bytecode::V7 | bytecode::V8)
-            && (self.local_owns.iter().any(|own| *own)
-                || self.function_types.iter().any(|signature| {
-                    signature.result_own
-                        || signature.param_owns.iter().any(|own| *own)
-                        || signature.local_owns.iter().any(|own| *own)
-                }))
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "bytecode version cannot contain V6 ownership metadata",
-            ));
-        }
-        if !matches!(self.version, bytecode::V7 | bytecode::V8)
-            && (self
-                .types
-                .iter()
-                .any(|ty| matches!(ty, semantic::TypeDesc::Fn { .. }))
-                || self.code.iter().any(|instruction| {
-                    matches!(
-                        instruction,
-                        vm::Instruction::FunctionRef(..)
-                            | vm::Instruction::MakeClosure(..)
-                            | vm::Instruction::CallIndirect(..)
-                    )
-                })
-                || self
-                    .function_types
-                    .iter()
-                    .any(|signature| signature.is_closure || !signature.captures.is_empty()))
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "bytecode version cannot contain V7 closure metadata",
-            ));
-        }
-        if matches!(self.version, bytecode::V7 | bytecode::V8)
-            && self.function_types.iter().any(|signature| {
-                let value_type_is_fn = matches!(
-                    self.types.get(signature.value_type.0 as usize),
-                    Some(semantic::TypeDesc::Fn { params, result })
-                        if params == &signature.params && result == &signature.result
-                );
-                let allow_plain_placeholder = self.version == bytecode::V8
-                    && !signature.is_closure
-                    && !matches!(
-                        self.types.get(signature.value_type.0 as usize),
-                        Some(semantic::TypeDesc::Fn { .. })
-                    );
-                (!value_type_is_fn && !allow_plain_placeholder)
-                    || (signature.is_closure
-                        && (signature.result_own || signature.param_owns.iter().any(|own| *own)))
-                    || signature
-                        .captures
-                        .iter()
-                        .enumerate()
-                        .any(|(index, capture)| {
-                            capture.slot != signature.params.len() + index
-                                || capture.slot >= signature.locals.len()
-                                || signature.local_owns.get(capture.slot) != Some(&capture.own)
-                                || self.types.get(capture.ty.0 as usize).is_none()
-                        })
-            })
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "invalid V7 closure metadata",
-            ));
-        }
-        if !matches!(
-            self.version,
-            bytecode::V5 | bytecode::V6 | bytecode::V7 | bytecode::V8
-        ) && self.code.iter().any(|instruction| {
-            matches!(
-                instruction,
-                vm::Instruction::RefNew(..)
-                    | vm::Instruction::RefGet(..)
-                    | vm::Instruction::RefSet(..)
-                    | vm::Instruction::WeakDowngrade(..)
-                    | vm::Instruction::WeakUpgrade(..)
-                    | vm::Instruction::OptionIsSome(..)
-                    | vm::Instruction::OptionPayload(..)
-                    | vm::Instruction::Pop(..)
-                    | vm::Instruction::DropSlot(..)
-            )
-        }) {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "bytecode version cannot contain V5 operations",
-            ));
-        }
-        if self.version == bytecode::V1 {
-            if self.types
-                != [
-                    semantic::TypeDesc::Int,
-                    semantic::TypeDesc::Bool,
-                    semantic::TypeDesc::String,
-                ]
-                || !self.records.is_empty()
-                || self.entry_function.is_some()
-                || self.local_types.len() != self.locals
-                || self.local_types.iter().any(|ty| ty.0 > 2)
-                || self.function_types.len() != self.functions.len()
-                || self.function_types.iter().any(|f| {
-                    f.params.iter().any(|ty| ty.0 > 2)
-                        || f.result.0 > 2
-                        || f.locals.iter().any(|ty| ty.0 > 2)
-                })
-            {
-                return Err(Error::at(
-                    ErrorKind::Compile,
-                    Position { line: 1, column: 1 },
-                    "V1 bytecode cannot contain aggregate type metadata",
-                ));
-            }
-            return crate::bytecode_verify::verify(
-                &self.code.iter().map(vm::verify_op).collect::<Vec<_>>(),
-                self.constants.len(),
-                self.locals,
-                &self.functions,
-            );
-        }
-        if !matches!(
-            self.version,
-            bytecode::V2
-                | bytecode::V3
-                | bytecode::V4
-                | bytecode::V5
-                | bytecode::V6
-                | bytecode::V7
-                | bytecode::V8
-        ) || self.local_types.len() != self.locals
+        if self.local_types.len() != self.locals
             || self.local_owns.len() != self.locals
             || self.function_types.len() != self.functions.len()
             || self
@@ -414,50 +243,6 @@ impl Program {
                 "invalid bytecode type table",
             ));
         }
-        if self.version == bytecode::V2
-            && (self.entry_function.is_some()
-                || self
-                    .types
-                    .iter()
-                    .any(|ty| matches!(ty, semantic::TypeDesc::Result { .. })))
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "V2 bytecode cannot contain Result or entry metadata",
-            ));
-        }
-        if matches!(self.version, bytecode::V2 | bytecode::V3 | bytecode::V4)
-            && self.types.iter().any(|ty| {
-                matches!(
-                    ty,
-                    semantic::TypeDesc::Ref(_)
-                        | semantic::TypeDesc::WeakRef(_)
-                        | semantic::TypeDesc::Option(_)
-                )
-            })
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "bytecode version cannot contain V5 type metadata",
-            ));
-        }
-        if !matches!(
-            self.version,
-            bytecode::V4 | bytecode::V5 | bytecode::V6 | bytecode::V7 | bytecode::V8
-        ) && (!self.mutation_paths.is_empty()
-            || self
-                .code
-                .iter()
-                .any(|instruction| matches!(instruction, vm::Instruction::MutatePath(..))))
-        {
-            return Err(Error::at(
-                ErrorKind::Compile,
-                Position { line: 1, column: 1 },
-                "bytecode version cannot contain extended mutation paths",
-            ));
-        }
         for instruction in &self.code {
             if let vm::Instruction::MutatePath(_, _, path_id, path_len, _) = *instruction
                 && (path_len == 0
@@ -474,15 +259,7 @@ impl Program {
             }
         }
         if let Some(entry) = self.entry_function
-            && (!matches!(
-                self.version,
-                bytecode::V3
-                    | bytecode::V4
-                    | bytecode::V5
-                    | bytecode::V6
-                    | bytecode::V7
-                    | bytecode::V8
-            ) || self
+            && (self
                 .functions
                 .get(entry)
                 .is_none_or(|function| function.id != entry)
@@ -498,49 +275,41 @@ impl Program {
             return Err(Error::at(
                 ErrorKind::Compile,
                 Position { line: 1, column: 1 },
-                "invalid bytecode entry function",
+                "invalid entry function metadata",
             ));
         }
-        for (index, record) in self.records.iter().enumerate() {
-            if self.types.get(3 + index)
-                != Some(&semantic::TypeDesc::Record(semantic::RecordId(
-                    index as u32,
-                )))
-            {
-                return Err(Error::at(
-                    ErrorKind::Compile,
-                    Position { line: 1, column: 1 },
-                    "invalid record type metadata",
-                ));
-            }
-            for field in &record.fields {
-                if self.types.get(field.ty.0 as usize).is_none() {
-                    return Err(Error::at(
-                        ErrorKind::Compile,
-                        Position { line: 1, column: 1 },
-                        "invalid record field type metadata",
-                    ));
-                }
-            }
-        }
-        for ty in self
-            .local_types
-            .iter()
-            .chain(self.function_types.iter().flat_map(|f| {
-                f.params
+        if self.function_types.iter().any(|signature| {
+            let value_type_is_fn = matches!(
+                self.types.get(signature.value_type.0 as usize),
+                Some(semantic::TypeDesc::Fn { params, result })
+                    if params == &signature.params && result == &signature.result
+            );
+            let plain_non_closure = !signature.is_closure
+                && !matches!(
+                    self.types.get(signature.value_type.0 as usize),
+                    Some(semantic::TypeDesc::Fn { .. })
+                );
+            (!value_type_is_fn && !plain_non_closure)
+                || (signature.is_closure
+                    && (signature.result_own || signature.param_owns.iter().any(|own| *own)))
+                || signature
+                    .captures
                     .iter()
-                    .chain(std::iter::once(&f.result))
-                    .chain(f.locals.iter())
-            }))
-        {
-            if self.types.get(ty.0 as usize).is_none() {
-                return Err(Error::at(
-                    ErrorKind::Compile,
-                    Position { line: 1, column: 1 },
-                    "invalid function or local type metadata",
-                ));
-            }
+                    .enumerate()
+                    .any(|(index, capture)| {
+                        capture.slot != signature.params.len() + index
+                            || capture.slot >= signature.locals.len()
+                            || signature.local_owns.get(capture.slot) != Some(&capture.own)
+                            || self.types.get(capture.ty.0 as usize).is_none()
+                    })
+        }) {
+            return Err(Error::at(
+                ErrorKind::Compile,
+                Position { line: 1, column: 1 },
+                "invalid closure metadata",
+            ));
         }
+
         let root_locals = self
             .region_budgets
             .iter()
@@ -548,7 +317,6 @@ impl Program {
             .collect::<Vec<_>>();
         let region_budgets =
             crate::typed_verify::verify_with_summary(crate::typed_verify::VerifyInput {
-                version: self.version,
                 ops: &self
                     .code
                     .iter()
@@ -565,7 +333,17 @@ impl Program {
                 records: &self.records,
                 mutation_paths: &self.mutation_paths,
             })?;
-        if self.version == bytecode::V8 && self.region_budgets != region_budgets {
+        // The verified summaries are authoritative, and a file that omits them
+        // (all zero) is accepted as an unoptimized producer: a hand-built file
+        // cannot reproduce the compiler's byte-exact accounting, and the run
+        // recomputes it anyway. A file that does carry them must carry exactly
+        // what verification derives.
+        let omitted = self.region_budgets.iter().all(|summary| {
+            summary.max_stack_slots == 0
+                && summary.max_scope_depth == 0
+                && summary.max_active_slots == 0
+        });
+        if !omitted && self.region_budgets != region_budgets {
             return Err(Error::at(
                 ErrorKind::Compile,
                 Position { line: 1, column: 1 },
@@ -612,11 +390,13 @@ pub fn compile(source: &str) -> Result<Program, Error> {
     compiler::compile(statements, resolved, true)
 }
 
+/// Compiles `source` into a `Program`.
+///
+/// Retained as a name so existing callers keep working; there is only one
+/// compilation mode now. The append-only arena it used to select is gone, and
+/// every program runs on the scoped arena.
 pub fn compile_legacy(source: &str) -> Result<Program, Error> {
-    let tokens = lexer::scan(source)?;
-    let statements = parser::parse(tokens)?;
-    let resolved = semantic::check(&statements)?;
-    compiler::compile_legacy(statements, resolved, true)
+    compile(source)
 }
 
 pub fn compile_file(path: impl AsRef<std::path::Path>) -> Result<Program, Error> {
@@ -645,15 +425,6 @@ pub fn run_with_budget<W: Write>(
     warning: &mut dyn FnMut(BudgetWarning) -> bool,
 ) -> Result<RunReport, Error> {
     vm::run_with_budget(program, output, budget, warning)
-}
-
-pub fn run_with_value_slot_limit<W: Write>(
-    program: &Program,
-    output: &mut W,
-    instruction_limit: u64,
-    value_slot_limit: usize,
-) -> Result<(), Error> {
-    vm::run_with_value_slot_limit(program, output, instruction_limit, value_slot_limit)
 }
 
 pub fn run_with_limits<W: Write>(

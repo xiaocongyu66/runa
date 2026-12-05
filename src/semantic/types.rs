@@ -255,6 +255,8 @@ pub(crate) enum NativeFunction {
     Slice,
     Join,
     Split,
+    Concat,
+    ToStr,
     Ok,
     Err,
     Ref,
@@ -265,12 +267,39 @@ pub(crate) enum NativeFunction {
 }
 
 impl NativeFunction {
+    /// The stable id this function compiles to, when it is a `NativeCall`
+    /// native at all.
+    ///
+    /// `Ok`/`Err`/`Ref`/`RefGet`/`RefSet`/`WeakDowngrade`/`WeakUpgrade` each have
+    /// their own dedicated opcode, so they return `None` rather than a bogus id.
+    pub(crate) fn native_id(self) -> Option<usize> {
+        match self {
+            Self::Length => Some(crate::vm::native::native_id::LENGTH),
+            Self::Slice => Some(crate::vm::native::native_id::SLICE),
+            Self::Join => Some(crate::vm::native::native_id::JOIN),
+            Self::Split => Some(crate::vm::native::native_id::SPLIT),
+            Self::Concat => Some(crate::vm::native::native_id::CONCAT),
+            Self::ToStr => Some(crate::vm::native::native_id::TO_STR),
+            Self::Ok
+            | Self::Err
+            | Self::Ref
+            | Self::RefGet
+            | Self::RefSet
+            | Self::WeakDowngrade
+            | Self::WeakUpgrade => None,
+        }
+    }
+}
+
+impl NativeFunction {
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
             "length" => Some(Self::Length),
             "slice" => Some(Self::Slice),
             "join" => Some(Self::Join),
             "split" => Some(Self::Split),
+            "concat" => Some(Self::Concat),
+            "toString" => Some(Self::ToStr),
             "ref" => Some(Self::Ref),
             _ => None,
         }

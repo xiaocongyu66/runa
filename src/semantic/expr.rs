@@ -384,10 +384,9 @@ pub(super) fn expression_with_ownership(
                 };
                 if let Some(native) = native {
                     let arity = match native {
-                        NativeFunction::Length => 1,
+                        NativeFunction::Length | NativeFunction::Ref | NativeFunction::ToStr => 1,
                         NativeFunction::Slice => 3,
-                        NativeFunction::Join | NativeFunction::Split => 2,
-                        NativeFunction::Ref => 1,
+                        NativeFunction::Join | NativeFunction::Split | NativeFunction::Concat => 2,
                         _ => unreachable!(),
                     };
                     if args.len() != arity {
@@ -405,6 +404,8 @@ pub(super) fn expression_with_ownership(
                         NativeFunction::Slice => TypeId(0),
                         NativeFunction::Join => TypeId(2),
                         NativeFunction::Split => TypeId(0),
+                        NativeFunction::Concat => TypeId(2),
+                        NativeFunction::ToStr => TypeId(2),
                         NativeFunction::Ref => TypeId(0),
                         _ => unreachable!(),
                     };
@@ -416,6 +417,8 @@ pub(super) fn expression_with_ownership(
                             (NativeFunction::Join, 0) => None,
                             (NativeFunction::Join, _) => Some(TypeId(2)),
                             (NativeFunction::Split, _) => Some(TypeId(2)),
+                            (NativeFunction::Concat, _) => Some(TypeId(2)),
+                            (NativeFunction::ToStr, _) => None,
                             (NativeFunction::Ref, _) => {
                                 expected.and_then(|ty| match r.type_table.get(ty.0 as usize) {
                                     Some(TypeDesc::Ref(item)) => Some(*item),
@@ -475,6 +478,8 @@ pub(super) fn expression_with_ownership(
                                     actual == TypeId(2)
                                 }
                             }
+                            NativeFunction::Concat => actual == TypeId(2),
+                            NativeFunction::ToStr => actual == TypeId(0) || actual == TypeId(1),
                             NativeFunction::Split => {
                                 if actual == TypeId(2) && index == 1 {
                                     result = array_type(r, TypeId(2));

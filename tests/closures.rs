@@ -10,14 +10,14 @@ fn assert_type_error(source: &str, message: &str) {
     assert!(error.message.contains(message), "{source}: {error}");
 }
 
-fn version(source: &str) -> u16 {
+fn format_major(source: &str) -> u8 {
     let bytes = compile(source).unwrap().to_bytes().unwrap();
-    u16::from_le_bytes([bytes[4], bytes[5]])
+    bytes[4]
 }
 
-fn legacy_version(source: &str) -> u16 {
+fn legacy_format_major(source: &str) -> u8 {
     let bytes = compile_legacy(source).unwrap().to_bytes().unwrap();
-    u16::from_le_bytes([bytes[4], bytes[5]])
+    bytes[4]
 }
 
 fn execute_roundtrip(source: &str) -> String {
@@ -370,8 +370,8 @@ fn nested_capture_in_a_branch_and_escaped_return() {
         let f = make(true)\n\
         print(f(5))";
     assert_eq!(execute(source).unwrap(), "16\n");
-    assert_eq!(version(source), 8);
-    assert_eq!(legacy_version(source), 7);
+    assert_eq!(format_major(source), 1);
+    assert_eq!(legacy_format_major(source), 1);
     assert_eq!(execute_roundtrip(source), "16\n");
 }
 
@@ -394,8 +394,8 @@ fn top_level_own_functions_remain_directly_callable_but_are_not_values() {
 #[test]
 fn single_file_regression_roundtrips_and_selects_v8_by_default() {
     let source = "fn inc(x: Int) -> Int { return x + 1 }\nlet f = fn(x: Int) -> Int { return inc(x) }\nprint(f(2))";
-    assert_eq!(version(source), 8);
-    assert_eq!(legacy_version(source), 7);
+    assert_eq!(format_major(source), 1);
+    assert_eq!(legacy_format_major(source), 1);
     assert_eq!(execute_roundtrip(source), "3\n");
     for fuse in [false, true] {
         let program = compile_with_fusion(source, fuse).unwrap();
@@ -404,13 +404,13 @@ fn single_file_regression_roundtrips_and_selects_v8_by_default() {
         assert_eq!(output, b"3\n");
     }
     assert_eq!(
-        version("fn inc(x: Int) -> Int { return x + 1 }\nprint(inc(2))"),
-        8
-    );
-    assert_eq!(version("let own x = 1\ndrop(x)"), 8);
-    assert_eq!(
-        legacy_version("fn inc(x: Int) -> Int { return x + 1 }\nprint(inc(2))"),
+        format_major("fn inc(x: Int) -> Int { return x + 1 }\nprint(inc(2))"),
         1
     );
-    assert_eq!(legacy_version("let own x = 1\ndrop(x)"), 6);
+    assert_eq!(format_major("let own x = 1\ndrop(x)"), 1);
+    assert_eq!(
+        legacy_format_major("fn inc(x: Int) -> Int { return x + 1 }\nprint(inc(2))"),
+        1
+    );
+    assert_eq!(legacy_format_major("let own x = 1\ndrop(x)"), 1);
 }

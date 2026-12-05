@@ -7,7 +7,8 @@ use runa::{ErrorKind, compile, compile_legacy, run, run_with_limits};
 fn aggregate_type_metadata_roundtrips_in_v2_bytecode() {
     let program = compile_legacy("type Point = { x: Int, y: Bool }\nprint(1)").unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 2);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     assert_eq!(decoded.to_bytes().unwrap(), bytes);
     let mut output = Vec::new();
@@ -108,7 +109,8 @@ fn record_mutation_supports_more_than_fifteen_fields_in_v4() {
     );
     let program = compile_legacy(&source).unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     assert_eq!(decoded.to_bytes().unwrap(), bytes);
     for program in [program, decoded] {
@@ -141,7 +143,8 @@ fn mutation_paths_longer_than_fifteen_steps_roundtrip_in_v4() {
     ));
     let program = compile_legacy(&source).unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     assert_eq!(decoded.to_bytes().unwrap(), bytes);
     for program in [program, decoded] {

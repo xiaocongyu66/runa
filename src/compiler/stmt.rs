@@ -89,7 +89,6 @@ impl Compiler {
                     }
                     let path_id = self.mutation_paths.len();
                     self.mutation_paths.push(encoded_path);
-                    self.needs_v4 = true;
                     self.code.push(Instruction::MutatePath(
                         slot,
                         index_count,
@@ -203,7 +202,7 @@ impl Compiler {
                 self.pop_scope(!terminates(then_branch), span.position);
                 if let Some(else_branch) = else_branch {
                     let then_terminates = terminates(then_branch);
-                    let end_jump = if then_terminates && self.typed_slots {
+                    let end_jump = if then_terminates {
                         None
                     } else {
                         let site = self.code.len();
@@ -437,7 +436,7 @@ impl Compiler {
                 self.push_scope(span.position);
                 self.statements(body)?;
                 self.pop_scope(!terminates(body), span.position);
-                if !self.typed_slots || !terminates(body) {
+                if !terminates(body) {
                     self.code.push(Instruction::Jump(start));
                 }
                 let end = self.code.len();

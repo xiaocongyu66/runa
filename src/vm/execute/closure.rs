@@ -814,7 +814,7 @@ pub(super) fn prepare_call(
         release_values(arguments, arena, strings, rc, own, position)?;
         return Err(resource_err(position, "VM value slot limit exceeded"));
     };
-    if program.version != crate::bytecode::V8 && total_slots > value_slot_limit {
+    if total_slots > value_slot_limit {
         release_values(captures, arena, strings, rc, own, position)?;
         release_values(arguments, arena, strings, rc, own, position)?;
         return Err(resource_err(position, "VM value slot limit exceeded"));

@@ -205,7 +205,7 @@ fn mutation_copies_aggregate_replacement_into_the_new_graph() {
 
 fn equality_program() -> crate::Program {
     crate::Program {
-        version: 6,
+        features: crate::bytecode::features::SUPPORTED,
         code: Vec::new(),
         positions: Vec::new(),
         constants: Vec::new(),

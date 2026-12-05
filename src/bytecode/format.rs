@@ -5,6 +5,11 @@ pub(super) fn format_error(message: &'static str) -> Error {
     Error::at(ErrorKind::Compile, Position { line: 1, column: 1 }, message)
 }
 
+/// A rejection that lists what the payload needs, such as unsupported features.
+pub(super) fn format_error_owned(message: String) -> Error {
+    Error::at(ErrorKind::Compile, Position { line: 1, column: 1 }, message)
+}
+
 pub(super) fn reserve_items<T>(items: &mut Vec<T>, count: usize) -> Result<(), Error> {
     items
         .try_reserve(count)

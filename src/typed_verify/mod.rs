@@ -1,6 +1,6 @@
-//! Typed verification for V2 bytecode.
+//! Typed verification for bytecode.
 //!
-//! Unlike the V1 stack-depth verifier, this module tracks operand-stack types
+//! Rather than a plain stack-depth check, this module tracks operand-stack types
 //! and local initialization state (`Uninit | Init(TypeId)`). It rejects type
 //! mismatches, use of uninitialized locals, and inconsistent control-flow
 //! merges before execution. Aggregate opcodes are added in a later slice; this
@@ -31,7 +31,6 @@ use ops::step;
 use state::{FrameState, Region, StepContext, invalid, merge_state};
 
 pub(crate) struct VerifyInput<'a> {
-    pub version: u16,
     pub ops: &'a [TypedOp],
     pub types: &'a [TypeDesc],
     pub constant_count: usize,
@@ -54,7 +53,6 @@ pub(crate) fn verify_with_summary(
     input: VerifyInput<'_>,
 ) -> Result<Vec<RegionBudgetSummary>, Error> {
     let VerifyInput {
-        version,
         ops,
         types,
         constant_count,
@@ -70,13 +68,8 @@ pub(crate) fn verify_with_summary(
     if ops.is_empty() {
         return Err(invalid("bytecode is empty"));
     }
-    if matches!(
-        version,
-        crate::bytecode::V5 | crate::bytecode::V6 | crate::bytecode::V7 | crate::bytecode::V8
-    ) {
-        validate_type_graph(types, records)?;
-    }
-    functions::validate_function_metadata(version, types, signatures)?;
+    validate_type_graph(types, records)?;
+    functions::validate_function_metadata(types, signatures)?;
     if signatures.len() != functions.len() {
         return Err(invalid("function signature count mismatch"));
     }
@@ -96,13 +89,6 @@ pub(crate) fn verify_with_summary(
         {
             return Err(invalid("invalid function type metadata"));
         }
-    }
-    if !matches!(
-        version,
-        crate::bytecode::V6 | crate::bytecode::V7 | crate::bytecode::V8
-    ) && local_owns.iter().any(|own| *own)
-    {
-        return Err(invalid("ownership metadata requires V6"));
     }
     if local_count > 1_000_000
         || local_types.len() != local_count
@@ -140,12 +126,6 @@ pub(crate) fn verify_with_summary(
             || function.params > function.locals
             || signatures[index].param_owns.len() != function.params
             || signatures[index].local_owns.len() != function.locals
-            || (!matches!(
-                version,
-                crate::bytecode::V6 | crate::bytecode::V7 | crate::bytecode::V8
-            ) && (signatures[index].result_own
-                || signatures[index].param_owns.iter().any(|own| *own)
-                || signatures[index].local_owns.iter().any(|own| *own)))
         {
             return Err(invalid("invalid function metadata"));
         }
@@ -167,29 +147,6 @@ pub(crate) fn verify_with_summary(
     }
     for (region_index, region) in regions.iter().enumerate() {
         for op in ops.iter().take(region.end).skip(region.start) {
-            if !matches!(version, crate::bytecode::V7 | crate::bytecode::V8)
-                && matches!(
-                    op,
-                    TypedOp::FunctionRef { .. }
-                        | TypedOp::MakeClosure { .. }
-                        | TypedOp::CallIndirect { .. }
-                )
-            {
-                return Err(invalid("function operations require V7"));
-            }
-            if !matches!(
-                version,
-                crate::bytecode::V6 | crate::bytecode::V7 | crate::bytecode::V8
-            ) && matches!(
-                op,
-                TypedOp::OwnNew { .. }
-                    | TypedOp::OwnMove(_)
-                    | TypedOp::OwnClone(_)
-                    | TypedOp::OwnIndex(_)
-                    | TypedOp::OwnField { .. }
-            ) {
-                return Err(invalid("ownership operations require V6"));
-            }
             match *op {
                 TypedOp::Str(index) if index >= constant_count => {
                     return Err(invalid("constant index out of bounds"));
@@ -286,7 +243,6 @@ pub(crate) fn verify_with_summary(
             ops[ip],
             &mut state,
             &StepContext {
-                version,
                 constant_count,
                 functions,
                 signatures,

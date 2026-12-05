@@ -447,7 +447,7 @@ mod tests {
             )
             .unwrap();
         let program = Program {
-            version: 6,
+            features: crate::bytecode::features::SUPPORTED,
             code: Vec::new(),
             positions: Vec::new(),
             constants: Vec::new(),
@@ -539,7 +539,7 @@ mod tests {
             TypeDesc::Option(TypeId(0)),
         ];
         let program = Program {
-            version: 6,
+            features: crate::bytecode::features::SUPPORTED,
             code: Vec::new(),
             positions: Vec::new(),
             constants: Vec::new(),
@@ -605,7 +605,7 @@ mod tests {
         let mut rc = RcHeap::new(1024);
         let mut own = OwnHeap::new(1024);
         let program = Program {
-            version: 6,
+            features: crate::bytecode::features::SUPPORTED,
             code: Vec::new(),
             positions: Vec::new(),
             constants: Vec::new(),

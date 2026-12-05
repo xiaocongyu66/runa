@@ -36,19 +36,11 @@ fn require_value_template(signature: &FunctionTypeInfo) -> Result<(), Error> {
 }
 
 pub(super) fn validate_function_metadata(
-    version: u16,
     types: &[TypeDesc],
     signatures: &[FunctionTypeInfo],
 ) -> Result<(), Error> {
-    if !matches!(version, crate::bytecode::V7 | crate::bytecode::V8) {
-        if types.iter().any(|ty| matches!(ty, TypeDesc::Fn { .. })) {
-            return Err(invalid("function types require V7"));
-        }
-        return Ok(());
-    }
     for signature in signatures {
-        if version == crate::bytecode::V8
-            && !signature.is_closure
+        if !signature.is_closure
             && !matches!(
                 types.get(signature.value_type.0 as usize),
                 Some(TypeDesc::Fn { .. })
@@ -88,9 +80,6 @@ pub(super) fn step_function(
     state: &mut FrameState,
     context: &StepContext<'_>,
 ) -> Result<(), Error> {
-    if !matches!(context.version, crate::bytecode::V7 | crate::bytecode::V8) {
-        return Err(invalid("function operations require V7"));
-    }
     match op {
         TypedOp::FunctionRef { template } => {
             let signature = context

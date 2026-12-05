@@ -1,5 +1,5 @@
 use super::format::{Decoder, format_error, put_usize};
-use super::{MAX_ITEMS, MAX_POSITION_COMPONENT, V1, V2, V3, V4, V5, V6, V7, V8};
+use super::{MAX_ITEMS, MAX_POSITION_COMPONENT};
 use crate::{Error, Position, vm::Instruction};
 
 pub(super) fn put_position(output: &mut Vec<u8>, position: Position) -> Result<(), Error> {
@@ -176,24 +176,6 @@ pub(super) fn put_instruction(output: &mut Vec<u8>, instruction: Instruction) ->
             output.push(34);
             pos!(p);
         }
-        Instruction::NativeLength(p) => {
-            output.push(37);
-            pos!(p);
-        }
-        Instruction::NativeSlice(type_id, p) => {
-            output.push(38);
-            index!(type_id);
-            pos!(p);
-        }
-        Instruction::NativeJoin(p) => {
-            output.push(39);
-            pos!(p);
-        }
-        Instruction::NativeSplit(type_id, p) => {
-            output.push(40);
-            index!(type_id);
-            pos!(p);
-        }
         Instruction::Dup => output.push(41),
         Instruction::ResultNew(type_id, is_err, p) => {
             output.push(42);
@@ -331,14 +313,18 @@ pub(super) fn put_instruction(output: &mut Vec<u8>, instruction: Instruction) ->
             index!(target_depth);
             pos!(p);
         }
+        Instruction::NativeCall(native_id, argc, type_id, p) => {
+            output.push(66);
+            index!(native_id);
+            index!(argc);
+            index!(type_id);
+            pos!(p);
+        }
     }
     Ok(())
 }
 
-pub(super) fn read_instruction(
-    input: &mut Decoder<'_>,
-    version: u16,
-) -> Result<Instruction, Error> {
+pub(super) fn read_instruction(input: &mut Decoder<'_>) -> Result<Instruction, Error> {
     macro_rules! idx {
         () => {
             input.usize()?
@@ -350,27 +336,6 @@ pub(super) fn read_instruction(
         };
     }
     let tag = input.u8()?;
-    if version == V1 && tag > 28 {
-        return Err(format_error("V1 bytecode contains a V2 opcode"));
-    }
-    if version == V2 && tag > 40 {
-        return Err(format_error("V2 bytecode contains a V3 opcode"));
-    }
-    if version == V3 && tag > 44 {
-        return Err(format_error("V3 bytecode contains a V4 opcode"));
-    }
-    if version < V5 && tag > 45 {
-        return Err(format_error("bytecode version cannot contain V5 opcode"));
-    }
-    if version < V6 && tag > 54 {
-        return Err(format_error("bytecode version cannot contain V6 opcode"));
-    }
-    if version < V7 && tag > 59 {
-        return Err(format_error("bytecode version cannot contain V7 opcode"));
-    }
-    if version < V8 && tag > 62 {
-        return Err(format_error("bytecode version cannot contain V8 opcode"));
-    }
     Ok(match tag {
         0 => Instruction::Int(i64::from_le_bytes(input.take(8)?.try_into().unwrap())),
         1 => match input.u8()? {
@@ -416,10 +381,6 @@ pub(super) fn read_instruction(
         32 => Instruction::ArrayGet(pos!()),
         33 => Instruction::RecordGet(idx!(), idx!(), pos!()),
         34 => Instruction::DeepEq(pos!()),
-        37 => Instruction::NativeLength(pos!()),
-        38 => Instruction::NativeSlice(idx!(), pos!()),
-        39 => Instruction::NativeJoin(pos!()),
-        40 => Instruction::NativeSplit(idx!(), pos!()),
         41 => Instruction::Dup,
         42 => {
             let type_id = idx!();
@@ -441,9 +402,6 @@ pub(super) fn read_instruction(
             Instruction::ResultPayload(type_id, is_err, pos!())
         }
         36 => {
-            if version == V1 {
-                return Err(format_error("V1 bytecode contains a V2 opcode"));
-            }
             let slot = idx!();
             let indices = idx!();
             let path = u64::from_le_bytes(
@@ -487,10 +445,8 @@ pub(super) fn read_instruction(
         63 => Instruction::EnterScope(idx!(), idx!(), idx!(), pos!()),
         64 => Instruction::ExitScope(idx!(), pos!()),
         65 => Instruction::UnwindScopes(idx!(), pos!()),
+        66 => Instruction::NativeCall(idx!(), idx!(), idx!(), pos!()),
         45 => {
-            if !matches!(version, V4 | V5 | V6 | V7 | V8) {
-                return Err(format_error("bytecode version cannot contain V4 opcode"));
-            }
             let slot = idx!();
             let indices = idx!();
             let path_id = idx!();

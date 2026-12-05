@@ -4,7 +4,6 @@ use super::aggregate::{
 use super::cleanup::{
     clone_value_owned, release_locals, release_value, retain_value, transfer_value,
 };
-use super::native::{native_join, native_length, native_slice, native_split};
 use super::own::OwnHeap;
 use super::value::{
     StringPool, Value, arena_err, err, finish_entry, host_io_err, inline_string, resource_err,
@@ -41,7 +40,6 @@ struct Frame {
 }
 
 pub(super) struct ExecutionConfig {
-    pub value_slot_limit: usize,
     pub arena_byte_limit: u64,
     pub rc_byte_limit: u64,
     pub own_byte_limit: u64,
@@ -55,11 +53,9 @@ pub(super) fn run_impl<W: Write>(
     config: &ExecutionConfig,
     warning: &mut dyn FnMut(BudgetWarning) -> bool,
 ) -> Result<RunReport, Error> {
-    let value_slot_limit = if program.version == crate::bytecode::V8 {
-        usize::MAX
-    } else {
-        config.value_slot_limit
-    };
+    // Scope-aware runs let the stack budget bound slot growth; the flat
+    // value-slot limit only ever applied to the older single-region layout.
+    let value_slot_limit = usize::MAX;
     let arena_byte_limit = config.arena_byte_limit;
     let rc_byte_limit = config.rc_byte_limit;
     let own_byte_limit = config.own_byte_limit;
@@ -74,25 +70,17 @@ pub(super) fn run_impl<W: Write>(
     };
     let soft_ledger = authority.ledger().cloned();
     let mut stack: Vec<Value> = Vec::new();
-    let scoped = program.version == crate::bytecode::V8;
-    let mut arena = (if scoped {
-        Arena::<Value>::new_scoped(arena_byte_limit)
-    } else {
-        Arena::<Value>::new(arena_byte_limit)
-    })
-    .with_memory_ledger(authority.clone());
+    let mut arena =
+        Arena::<Value>::new_scoped(arena_byte_limit).with_memory_ledger(authority.clone());
     let mut strings = StringPool::with_memory_ledger(
         &program.constants,
         arena_byte_limit,
-        scoped,
+        true,
         authority.clone(),
     );
     let mut rc = RcHeap::with_memory_ledger(rc_byte_limit, authority.clone());
     let mut own = OwnHeap::with_memory_ledger(own_byte_limit, authority);
-    let track_refs = matches!(
-        program.version,
-        crate::bytecode::V5 | crate::bytecode::V6 | crate::bytecode::V7 | crate::bytecode::V8
-    );
+    let track_refs = true;
     let initial_slots = program
         .entry_function
         .map(|entry| &program.functions[entry].locals)
@@ -112,20 +100,16 @@ pub(super) fn run_impl<W: Write>(
         .map_or(initial_slots, |summary| summary.root_local_slots);
     let root_owner = arena.current_owner();
     let mut local_owners = vec![root_owner; initial_slots];
-    let mut slot_budget = if program.version == crate::bytecode::V8 {
-        Some(SlotBudget::new(
-            budget.config.stack,
-            root_local_slots,
-            if program.entry_function.is_some() {
-                BudgetScopeKind::Function
-            } else {
-                BudgetScopeKind::Run
-            },
-            warning,
-        )?)
-    } else {
-        None
-    };
+    let mut slot_budget = Some(SlotBudget::new(
+        budget.config.stack,
+        root_local_slots,
+        if program.entry_function.is_some() {
+            BudgetScopeKind::Function
+        } else {
+            BudgetScopeKind::Run
+        },
+        warning,
+    )?);
     let mut frames: Vec<Frame> = Vec::new();
     let mut base = 0usize;
     let mut ip = program
@@ -172,7 +156,7 @@ pub(super) fn run_impl<W: Write>(
                 let total_slots = new_locals_len
                     .checked_add(after_argument_transfer)
                     .ok_or_else(|| resource_err(position, "VM value slot limit exceeded"))?;
-                if program.version != crate::bytecode::V8 && total_slots > value_slot_limit {
+                if total_slots > value_slot_limit {
                     return Err(resource_err(position, "VM value slot limit exceeded"));
                 }
                 let callee_root_slots = program
@@ -423,6 +407,36 @@ pub(super) fn run_impl<W: Write>(
                 let value = add_values(a, b, position)?;
                 locals[base + dst] = value;
             }
+            Instruction::NativeCall(native_id, argc, type_id, _) => {
+                if argc > stack.len() {
+                    return Err(err(position, "verified native argument underflow"));
+                }
+                let args = stack.split_off(stack.len() - argc);
+                check_value_slot(stack.len(), locals.len(), value_slot_limit, position)?;
+                let result = super::native::call_native(
+                    native_id,
+                    &args,
+                    type_id,
+                    program,
+                    &mut arena,
+                    &mut strings,
+                    position,
+                )?;
+                if track_refs {
+                    for argument in args {
+                        release_value(
+                            argument,
+                            &mut arena,
+                            &mut strings,
+                            &mut rc,
+                            &mut own,
+                            position,
+                        )?;
+                    }
+                    retain_value(result, &arena, &mut rc, position)?;
+                }
+                push_value(&mut stack, locals.len(), value_slot_limit, result, position)?;
+            }
             Instruction::ArrayNew(type_id, count, _) => {
                 if !matches!(
                     program.types.get(type_id),
@@ -585,84 +599,6 @@ pub(super) fn run_impl<W: Write>(
                         &mut own,
                         position,
                     )?;
-                }
-                push_value(&mut stack, locals.len(), value_slot_limit, value, position)?;
-            }
-            Instruction::NativeLength(_) => {
-                let input = stack
-                    .pop()
-                    .ok_or_else(|| err(position, "verified native length stack underflow"))?;
-                check_value_slot(stack.len(), locals.len(), value_slot_limit, position)?;
-                let value = native_length(input, program, &arena, &strings, position)?;
-                if track_refs {
-                    release_value(input, &mut arena, &mut strings, &mut rc, &mut own, position)?;
-                }
-                push_value(&mut stack, locals.len(), value_slot_limit, value, position)?;
-            }
-            Instruction::NativeSlice(type_id, _) => {
-                let end = pop_int(&mut stack, position)?;
-                let start = pop_int(&mut stack, position)?;
-                let input = stack
-                    .pop()
-                    .ok_or_else(|| err(position, "verified native slice stack underflow"))?;
-                check_value_slot(stack.len(), locals.len(), value_slot_limit, position)?;
-                let value = native_slice(
-                    input,
-                    (start, end),
-                    type_id,
-                    program,
-                    &mut arena,
-                    &mut strings,
-                    position,
-                )?;
-                if track_refs {
-                    retain_value(value, &arena, &mut rc, position)?;
-                    release_value(input, &mut arena, &mut strings, &mut rc, &mut own, position)?;
-                }
-                push_value(&mut stack, locals.len(), value_slot_limit, value, position)?;
-            }
-            Instruction::NativeJoin(_) => {
-                let separator = stack
-                    .pop()
-                    .ok_or_else(|| err(position, "verified native join stack underflow"))?;
-                let values = stack
-                    .pop()
-                    .ok_or_else(|| err(position, "verified native join stack underflow"))?;
-                check_value_slot(stack.len(), locals.len(), value_slot_limit, position)?;
-                let value =
-                    native_join(values, separator, program, &arena, &mut strings, position)?;
-                if track_refs {
-                    release_value(
-                        values,
-                        &mut arena,
-                        &mut strings,
-                        &mut rc,
-                        &mut own,
-                        position,
-                    )?;
-                }
-                push_value(&mut stack, locals.len(), value_slot_limit, value, position)?;
-            }
-            Instruction::NativeSplit(type_id, _) => {
-                let separator = stack
-                    .pop()
-                    .ok_or_else(|| err(position, "verified native split stack underflow"))?;
-                let value = stack
-                    .pop()
-                    .ok_or_else(|| err(position, "verified native split stack underflow"))?;
-                check_value_slot(stack.len(), locals.len(), value_slot_limit, position)?;
-                let input = value;
-                let value = native_split(
-                    input,
-                    separator,
-                    type_id,
-                    program,
-                    &mut arena,
-                    &mut strings,
-                    position,
-                )?;
-                if track_refs {
-                    release_value(input, &mut arena, &mut strings, &mut rc, &mut own, position)?;
                 }
                 push_value(&mut stack, locals.len(), value_slot_limit, value, position)?;
             }

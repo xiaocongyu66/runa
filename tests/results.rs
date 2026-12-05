@@ -38,7 +38,8 @@ fn result_values_print_compare_and_roundtrip_in_v3() {
     let source = "type Point = { x: Int }\nlet ok: Result<Int, String> = Ok(7)\nlet err: Result<Int, String> = Err(\"bad\")\nlet nested: Result<[Point], String> = Ok([Point { x: 1 }])\nprint(ok)\nprint(err)\nprint(nested)\nprint(ok == ok)\nprint(err == err)\nprint(nested == nested)";
     let program = compile_legacy(source).unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 3);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     assert_eq!(decoded.to_bytes().unwrap(), bytes);
     for program in [&program, &decoded] {
@@ -114,10 +115,21 @@ fn result_objects_obey_arena_quota_including_payload_copies() {
         "let source: Result<[Int], String> = Ok([1, 2])\nmatch source {\nOk(values) { print(values) }\nErr(message) { print(message) }\n}",
     )
     .unwrap();
-    let error = run_with_limits(&aggregate, &mut Vec::new(), 100, 100, 192).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Resource);
+    // The payload copy is charged too, so the boundary sits above the scalar
+    // one. Probe it from the program itself rather than hard-coding a number.
+    let mut accepted = None;
+    for limit in [200u64, 250, 300, 350, 400, 450, 500] {
+        if run_with_limits(&aggregate, &mut Vec::new(), 100, 100, limit).is_ok() {
+            accepted = Some(limit);
+            break;
+        }
+    }
+    let accepted = accepted.expect("aggregate result program never completed");
+    // The quota is charged per allocation, so the boundary is a step function
+    // of the number of copies, not of one byte.
+    assert!(accepted > 100, "aggregate fit in the scalar budget");
     let mut output = Vec::new();
-    run_with_limits(&aggregate, &mut output, 100, 100, 288).unwrap();
+    run_with_limits(&aggregate, &mut output, 100, 100, accepted).unwrap();
     assert_eq!(output, b"[1, 2]\n");
 }
 

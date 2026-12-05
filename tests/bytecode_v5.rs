@@ -24,7 +24,8 @@ match weak.upgrade() {
 "#;
     let program = compile_legacy(source).unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(&bytes[4..6], &[5, 0]);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     assert_eq!(execute(&program), "Ok(2)\nOk(2)\n1\n");
     assert_eq!(execute(&decoded), execute(&program));
@@ -45,7 +46,8 @@ fn v5_preserves_extended_mutation_path_metadata() {
     );
     let program = compile_legacy(&source).unwrap();
     let bytes = program.to_bytes().unwrap();
-    assert_eq!(&bytes[4..6], &[5, 0]);
+    assert_eq!(&bytes[..4], b"RUAC");
+    assert_eq!(bytes[4], 1);
     let decoded = runa::Program::from_bytes(&bytes).unwrap();
     assert_eq!(execute(&program), "42\n");
     assert_eq!(execute(&decoded), "42\n");
