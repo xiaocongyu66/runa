@@ -1,6 +1,10 @@
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::TryReserveError;
 
+use crate::budget::{
+    BudgetDimension, BudgetExhausted, BudgetScope, BudgetScopeKind, MemoryAuthority,
+    MemoryChargeError, MemoryLedger,
+};
 use crate::{Error, ErrorKind, Position, semantic::TypeId};
 
 use super::own::OwnValue;
@@ -58,6 +62,7 @@ pub(crate) enum RcSetError {
         value: RcPayload,
     },
     Quota(RcPayload),
+    SharedQuota(RcPayload, Box<crate::BudgetExhausted>),
     SizeOverflow(RcPayload),
 }
 
@@ -65,6 +70,7 @@ pub(crate) enum RcSetError {
 pub(crate) enum RcError {
     InvalidHandle,
     Quota,
+    SharedQuotaExceeded(Box<crate::BudgetExhausted>),
     SizeOverflow,
     CountOverflow,
     HandleOverflow,
@@ -79,9 +85,21 @@ pub(crate) struct RcAllocError {
 
 impl RcError {
     pub(super) fn into_error(self, position: Position) -> Error {
-        match self {
+        let error = match self {
+            Self::SharedQuotaExceeded(detail) => {
+                return Error::at(
+                    ErrorKind::Resource,
+                    position,
+                    "shared memory budget exhausted",
+                )
+                .with_resource_detail(*detail);
+            }
+            error => error,
+        };
+        match error {
             Self::InvalidHandle => Error::at(ErrorKind::Runtime, position, "invalid ref handle"),
             Self::Quota => Error::at(ErrorKind::Resource, position, "RC heap quota exceeded"),
+            Self::SharedQuotaExceeded(_) => unreachable!("shared budget detail is returned above"),
             Self::SizeOverflow => {
                 Error::at(ErrorKind::Resource, position, "RC payload size overflow")
             }
@@ -129,15 +147,22 @@ pub(crate) struct RcHeap {
     free_head: Option<u32>,
     used_bytes: Cell<u64>,
     quota_bytes: u64,
+    memory: MemoryAuthority,
 }
 
 impl RcHeap {
+    #[cfg(test)]
     pub(super) fn new(quota_bytes: u64) -> Self {
+        Self::with_memory_ledger(quota_bytes, MemoryAuthority::pools())
+    }
+
+    pub(super) fn with_memory_ledger(quota_bytes: u64, memory: MemoryAuthority) -> Self {
         Self {
             slots: Vec::new(),
             free_head: None,
             used_bytes: Cell::new(0),
             quota_bytes,
+            memory,
         }
     }
 
@@ -147,13 +172,23 @@ impl RcHeap {
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), RcError> {
+        // One authority decides: the shared ledger across the run, or this pool's
+        // own quota. Never both, never neither.
         let next = self
             .used_bytes
             .get()
             .checked_add(bytes)
             .ok_or(RcError::Quota)?;
-        if next > self.quota_bytes {
-            return Err(RcError::Quota);
+        match &self.memory {
+            MemoryAuthority::Shared(ledger) => {
+                ledger.try_charge(bytes).map_err(|error| {
+                    RcError::SharedQuotaExceeded(Box::new(memory_detail(ledger, &error)))
+                })?;
+            }
+            MemoryAuthority::Pools if next > self.quota_bytes => {
+                return Err(RcError::Quota);
+            }
+            MemoryAuthority::Pools => {}
         }
         self.used_bytes.set(next);
         Ok(())
@@ -166,6 +201,11 @@ impl RcHeap {
             .checked_sub(bytes)
             .ok_or(RcError::InvalidHandle)?;
         self.used_bytes.set(next);
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // Only the real release point refunds, exactly once per allocation.
+            // Refunding an uncharged amount is reported, not panicked.
+            ledger.refund(bytes).map_err(|_| RcError::InvalidHandle)?;
+        }
         Ok(())
     }
 
@@ -496,20 +536,70 @@ impl RcHeap {
                 }));
             }
         };
+        let old_payload_bytes = payload_bytes.get();
         let next = self
             .used_bytes
             .get()
-            .checked_sub(payload_bytes.get())
+            .checked_sub(old_payload_bytes)
             .and_then(|bytes| bytes.checked_add(new_bytes))
             .ok_or(RcError::Quota)?;
-        if next > self.quota_bytes {
-            return Ok(Err(RcSetError::Quota(value)));
-        }
+        let charged_increase = match &self.memory {
+            // Only the shared ledger reserves before the swap, and only it can
+            // reject with structured detail; a pool-only run checks its own quota.
+            MemoryAuthority::Shared(ledger) if new_bytes > old_payload_bytes => {
+                if let Err(error) = ledger.try_charge(new_bytes - old_payload_bytes) {
+                    return Ok(Err(RcSetError::SharedQuota(
+                        value,
+                        Box::new(memory_detail(ledger, &error)),
+                    )));
+                }
+                true
+            }
+            MemoryAuthority::Pools if next > self.quota_bytes => {
+                return Ok(Err(RcSetError::Quota(value)));
+            }
+            _ => false,
+        };
         let old = std::mem::replace(&mut *current, value);
         payload_bytes.set(new_bytes);
         drop(current);
         self.used_bytes.set(next);
+        if let MemoryAuthority::Shared(ledger) = &self.memory
+            && !charged_increase
+            && old_payload_bytes > new_bytes
+        {
+            // Refunding an uncharged amount is reported, not panicked. The swap
+            // already happened, so a report here fails the whole `set`.
+            ledger
+                .refund(old_payload_bytes - new_bytes)
+                .map_err(|_| RcError::Quota)?;
+        }
         Ok(Ok(old))
+    }
+}
+
+fn memory_detail(ledger: &MemoryLedger, error: &MemoryChargeError) -> BudgetExhausted {
+    let (remaining, requested) = match *error {
+        MemoryChargeError::Hard {
+            remaining,
+            requested,
+            ..
+        }
+        | MemoryChargeError::Aborted {
+            remaining,
+            requested,
+            ..
+        } => (remaining, requested),
+    };
+    BudgetExhausted {
+        scope: BudgetScope {
+            id: 0,
+            kind: BudgetScopeKind::Run,
+        },
+        dimension: BudgetDimension::Memory,
+        requested,
+        remaining,
+        limit: ledger.hard(),
     }
 }
 

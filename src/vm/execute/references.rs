@@ -284,6 +284,18 @@ pub(super) fn handle(instruction: Instruction<()>, context: Context<'_, '_>) -> 
                     }
                     make_ref_error(result_type, message, strings, arena, position)?
                 }
+                Ok(Err(RcSetError::SharedQuota(value, detail))) => {
+                    if track_refs {
+                        release_payload(value, arena, strings, rc, own, position)?;
+                        release_value(returned, arena, strings, rc, own, position)?;
+                    }
+                    return Err(Error::at(
+                        crate::ErrorKind::Resource,
+                        position,
+                        "shared memory budget exhausted",
+                    )
+                    .with_resource_detail(*detail));
+                }
                 Ok(Err(RcSetError::Quota(value))) => {
                     if track_refs {
                         release_payload(value, arena, strings, rc, own, position)?;

@@ -8,7 +8,7 @@ use super::util::{check_value_slot, push_value};
 use crate::arena::{Arena, ArenaStage};
 use crate::budget::SlotBudget;
 use crate::semantic::{TypeDesc, TypeId};
-use crate::{Error, FunctionTypeInfo, Position, Program};
+use crate::{BudgetWarning, Error, FunctionTypeInfo, Position, Program};
 
 pub(super) struct Context<'a, 's> {
     pub stack: &'a mut Vec<Value>,
@@ -44,6 +44,7 @@ pub(super) struct ExecuteContext<'a, 's> {
     pub value_slot_limit: usize,
     pub track_refs: bool,
     pub slot_budget: &'a mut Option<SlotBudget>,
+    pub warning: &'a mut dyn FnMut(BudgetWarning) -> bool,
     pub local_owners: &'a mut Vec<u64>,
 }
 
@@ -66,6 +67,7 @@ pub(super) fn dispatch(
         value_slot_limit,
         track_refs,
         slot_budget,
+        warning,
         local_owners,
     } = context;
     let position = *position;
@@ -118,7 +120,7 @@ pub(super) fn dispatch(
                 .get(call.function + 1)
                 .map_or(info.locals, |summary| summary.root_local_slots);
             let (budget_root, budget_depth) = if let Some(slot_budget) = slot_budget {
-                slot_budget.push_frame(callee_root_slots, stack.len(), position)?
+                slot_budget.push_frame(callee_root_slots, stack.len(), position, warning)?
             } else {
                 (0, 0)
             };

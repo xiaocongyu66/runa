@@ -3,6 +3,10 @@
 //! Legacy arenas are append-only. V8 uses generation-checked object slots whose
 //! allocations are owned by runtime scopes and reclaimed on scope exit.
 
+use crate::budget::{
+    BudgetDimension, BudgetExhausted, BudgetScope, BudgetScopeKind, MemoryAuthority,
+    MemoryChargeError, MemoryLedger,
+};
 use crate::scope::{EXTERNAL_OWNER, ScopeError, ScopeOwnership};
 use std::collections::TryReserveError;
 use std::fmt;
@@ -41,6 +45,7 @@ impl Handle {
 pub enum ArenaError {
     SizeOverflow,
     QuotaExceeded,
+    SharedQuotaExceeded(Box<crate::BudgetExhausted>),
     HandleOverflow,
     StageMismatch,
     Allocation(TryReserveError),
@@ -52,11 +57,37 @@ impl fmt::Display for ArenaError {
         match self {
             Self::SizeOverflow => f.write_str("arena logical size overflow"),
             Self::QuotaExceeded => f.write_str("arena quota exceeded"),
+            Self::SharedQuotaExceeded(_) => f.write_str("shared memory budget exhausted"),
             Self::HandleOverflow => f.write_str("arena handle range exhausted"),
             Self::StageMismatch => f.write_str("staged objects do not match preflight"),
             Self::Allocation(error) => write!(f, "arena allocation failed: {error}"),
             Self::StaleReservation => f.write_str("arena reservation is stale"),
         }
+    }
+}
+
+fn memory_detail(ledger: &MemoryLedger, error: &MemoryChargeError) -> BudgetExhausted {
+    let (remaining, requested) = match *error {
+        MemoryChargeError::Hard {
+            remaining,
+            requested,
+            ..
+        }
+        | MemoryChargeError::Aborted {
+            remaining,
+            requested,
+            ..
+        } => (remaining, requested),
+    };
+    BudgetExhausted {
+        scope: BudgetScope {
+            id: 0,
+            kind: BudgetScopeKind::Run,
+        },
+        dimension: BudgetDimension::Memory,
+        requested,
+        remaining,
+        limit: ledger.hard(),
     }
 }
 
@@ -117,6 +148,7 @@ struct ObjectSlab<T> {
     quota_bytes: u64,
     max_slot: u32,
     ownership: ScopeOwnership,
+    memory: MemoryAuthority,
 }
 
 /// An object arena. V1-V7 use the append-only legacy representation; V8 uses
@@ -125,6 +157,7 @@ pub struct Arena<T> {
     legacy: LegacyArena<T>,
     slab: ObjectSlab<T>,
     scoped: bool,
+    memory: MemoryAuthority,
 }
 
 impl<T> Arena<T> {
@@ -140,8 +173,13 @@ impl<T> Arena<T> {
                 quota_bytes,
                 max_handle,
             },
-            slab: ObjectSlab::new(quota_bytes, max_handle.min(SCOPED_SLOT_MASK)),
+            slab: ObjectSlab::new(
+                quota_bytes,
+                max_handle.min(SCOPED_SLOT_MASK),
+                MemoryAuthority::pools(),
+            ),
             scoped: false,
+            memory: MemoryAuthority::pools(),
         }
     }
 
@@ -153,9 +191,16 @@ impl<T> Arena<T> {
                 quota_bytes,
                 max_handle: u32::MAX,
             },
-            slab: ObjectSlab::new(quota_bytes, SCOPED_SLOT_MASK),
+            slab: ObjectSlab::new(quota_bytes, SCOPED_SLOT_MASK, MemoryAuthority::pools()),
             scoped: true,
+            memory: MemoryAuthority::pools(),
         }
+    }
+
+    pub(crate) fn with_memory_ledger(mut self, memory: MemoryAuthority) -> Self {
+        self.slab.memory = memory.clone();
+        self.memory = memory;
+        self
     }
 
     pub fn is_scoped(&self) -> bool {
@@ -242,8 +287,19 @@ impl<T> Arena<T> {
         let total = used_bytes
             .checked_add(charged_bytes)
             .ok_or(ArenaError::SizeOverflow)?;
-        if total > quota_bytes {
-            return Err(ArenaError::QuotaExceeded);
+        // One authority per run: the shared ledger reserves, or each pool checks
+        // its own quota. Never both, never neither.
+        match &self.memory {
+            // Preflight so the caller can report exhaustion before staging.
+            MemoryAuthority::Shared(ledger) => {
+                ledger.would_charge(charged_bytes).map_err(|error| {
+                    ArenaError::SharedQuotaExceeded(Box::new(memory_detail(ledger, &error)))
+                })?
+            }
+            MemoryAuthority::Pools if total > quota_bytes => {
+                return Err(ArenaError::QuotaExceeded);
+            }
+            MemoryAuthority::Pools => {}
         }
         if self.scoped {
             self.slab.check_handles(slot_counts.len())?;
@@ -322,7 +378,10 @@ impl<T> Arena<T> {
             .used_bytes
             .checked_add(stage.charged_bytes)
             .ok_or(ArenaError::SizeOverflow)?;
-        if total_bytes > self.legacy.quota_bytes {
+        // The shared ledger is the single authority once attached: it already
+        // enforces this ceiling against the whole run, so a duplicate per-pool
+        // check would only mask the structured exhaustion report.
+        if self.memory.is_pools() && total_bytes > self.legacy.quota_bytes {
             return Err(ArenaError::QuotaExceeded);
         }
         let first =
@@ -355,6 +414,13 @@ impl<T> Arena<T> {
             .objects
             .try_reserve(stage.objects.len())
             .map_err(ArenaError::Allocation)?;
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // Charged only after every fallible reserve, so a failure cannot
+            // leave a charge committed without the objects it belongs to.
+            ledger.try_charge(stage.charged_bytes).map_err(|error| {
+                ArenaError::SharedQuotaExceeded(Box::new(memory_detail(ledger, &error)))
+            })?;
+        }
         self.legacy.objects.extend(stage.objects);
         self.legacy.used_bytes = total_bytes;
         Ok(handles)
@@ -440,7 +506,7 @@ impl<T> Arena<T> {
 }
 
 impl<T> ObjectSlab<T> {
-    fn new(quota_bytes: u64, max_slot: u32) -> Self {
+    fn new(quota_bytes: u64, max_slot: u32, memory: MemoryAuthority) -> Self {
         Self {
             slots: Vec::new(),
             free_slots: Vec::new(),
@@ -449,6 +515,7 @@ impl<T> ObjectSlab<T> {
             quota_bytes,
             max_slot,
             ownership: ScopeOwnership::new(),
+            memory,
         }
     }
 
@@ -479,6 +546,13 @@ impl<T> ObjectSlab<T> {
                     .and_then(|slots| bytes.checked_add(slots))
             })
             .ok_or(ArenaError::SizeOverflow)?;
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // Preflight against the shared ledger without committing the charge.
+            ledger.would_charge(charged_bytes).map_err(|error| {
+                ArenaError::SharedQuotaExceeded(Box::new(memory_detail(ledger, &error)))
+            })?;
+            return self.check_handles(object_count);
+        }
         let total = self
             .used_bytes
             .checked_add(charged_bytes)
@@ -505,10 +579,15 @@ impl<T> ObjectSlab<T> {
             .used_bytes
             .checked_add(stage.charged_bytes)
             .ok_or(ArenaError::SizeOverflow)?;
-        if total_bytes > self.quota_bytes {
+        if self.memory.is_pools() && total_bytes > self.quota_bytes {
             return Err(ArenaError::QuotaExceeded);
         }
-        self.check_handles(stage.objects.len())?;
+        // Preflight so a rejection happens before any slot is touched.
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            ledger.would_charge(stage.charged_bytes).map_err(|error| {
+                ArenaError::SharedQuotaExceeded(Box::new(memory_detail(ledger, &error)))
+            })?;
+        }
         let additional = stage.objects.len().saturating_sub(self.free_slots.len());
         self.slots
             .try_reserve(additional)
@@ -563,6 +642,13 @@ impl<T> ObjectSlab<T> {
             handles.push(Handle::scoped(slot, generation));
         }
         self.used_bytes = total_bytes;
+        // Committed last, exactly where the pool's own byte count is, so a
+        // failure anywhere above leaves both untouched.
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            ledger.try_charge(stage.charged_bytes).map_err(|error| {
+                ArenaError::SharedQuotaExceeded(Box::new(memory_detail(ledger, &error)))
+            })?;
+        }
         Ok(handles)
     }
 
@@ -585,6 +671,9 @@ impl<T> ObjectSlab<T> {
     }
 
     fn free_allocations(&mut self, allocations: Vec<u32>) -> Result<(), ArenaError> {
+        // Each slot is already taken apart here, so refunding inside the same
+        // pass adds no extra traversal: the sweep is O(allocations) either way
+        // and the refund is fused with the teardown it belongs to.
         for slot in allocations {
             let index = usize::try_from(slot).map_err(|_| ArenaError::HandleOverflow)?;
             let entry = self
@@ -592,10 +681,19 @@ impl<T> ObjectSlab<T> {
                 .get_mut(index)
                 .ok_or(ArenaError::StaleReservation)?;
             let object = entry.value.take().ok_or(ArenaError::StaleReservation)?;
+            let bytes = entry.bytes;
             self.used_bytes = self
                 .used_bytes
-                .checked_sub(entry.bytes)
+                .checked_sub(bytes)
                 .ok_or(ArenaError::StaleReservation)?;
+            if let MemoryAuthority::Shared(ledger) = &self.memory {
+                // Refunding an uncharged amount is reported, not panicked, and the
+                // refund sits directly beside the pool decrement so no fallible
+                // step can leave the two counters diverged.
+                ledger
+                    .refund(bytes)
+                    .map_err(|_| ArenaError::StaleReservation)?;
+            }
             entry.bytes = 0;
             entry.generation = entry.generation.wrapping_add(1) & SCOPED_GENERATION_MASK;
             self.live_objects = self
@@ -661,10 +759,22 @@ impl<T> ObjectSlab<T> {
         }
         self.ownership.clear_slot(slot).map_err(ArenaError::from)?;
         let object = entry.value.take().ok_or(ArenaError::StaleReservation)?;
+        let bytes = entry.bytes;
         self.used_bytes = self
             .used_bytes
-            .checked_sub(entry.bytes)
+            .checked_sub(bytes)
             .ok_or(ArenaError::StaleReservation)?;
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // This is a real release point, exactly like scope teardown: an
+            // externally owned object leaving its owner must return its bytes.
+            // Missing it here silently drained the run total on every release of
+            // a ref-held aggregate. Refunding an uncharged amount is reported, not
+            // panicked, and the refund sits directly beside the pool decrement so
+            // no fallible step can leave the two counters diverged.
+            ledger
+                .refund(bytes)
+                .map_err(|_| ArenaError::StaleReservation)?;
+        }
         entry.bytes = 0;
         entry.generation = entry.generation.wrapping_add(1) & SCOPED_GENERATION_MASK;
         self.live_objects = self
@@ -825,6 +935,28 @@ mod tests {
         assert_eq!(arena.take_external_object(handle).unwrap(), vec![6, 7]);
         assert_eq!(arena.get(handle), None);
         assert_eq!(arena.used_bytes(), 0);
+    }
+
+    #[test]
+    fn scoped_external_release_also_refunds_the_shared_ledger() {
+        // An externally owned object leaving its owner is a real release point.
+        // The pool teardown test covers the count but not the run total, which is
+        // how a ref-held aggregate could silently drain the shared budget.
+        use crate::budget::BudgetPool;
+        let ledger = crate::budget::MemoryLedger::new(BudgetPool { soft: 64, hard: 64 });
+        let mut arena = Arena::<i32>::new_scoped(64)
+            .with_memory_ledger(crate::budget::MemoryAuthority::shared(ledger.clone()));
+        arena.push_scope().unwrap();
+        let mut stage = arena.preflight(&[2]).unwrap();
+        Arena::stage_object(&mut stage, vec![6, 7]).unwrap();
+        let handle = arena.commit(stage).unwrap()[0];
+        arena.transfer_object(handle, EXTERNAL_OWNER).unwrap();
+        arena.exit_scope().unwrap();
+        assert_eq!(arena.take_external_object(handle).unwrap(), vec![6, 7]);
+        assert_eq!(arena.used_bytes(), 0);
+        // The ledger must be empty again, or the next allocation would start
+        // from a phantom balance that the pool count never sees.
+        assert_eq!(ledger.used(), 0);
     }
 
     #[test]

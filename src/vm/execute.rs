@@ -12,7 +12,10 @@ use super::value::{
 };
 use super::{Instruction, RcHeap, RcId};
 use crate::arena::Arena;
-use crate::budget::{Budget, BudgetScopeKind, BudgetState, BudgetWarning, RunReport, SlotBudget};
+use crate::budget::{
+    Budget, BudgetScopeKind, BudgetState, BudgetWarning, MemoryAuthority, MemoryLedger, RunReport,
+    SlotBudget,
+};
 use crate::{Error, Position, Program};
 use std::io::Write;
 
@@ -61,20 +64,31 @@ pub(super) fn run_impl<W: Write>(
     let rc_byte_limit = config.rc_byte_limit;
     let own_byte_limit = config.own_byte_limit;
     let mut budget = BudgetState::new(config.budget, config.legacy)?;
+    // The legacy wrappers never configured a shared total, so each pool keeps
+    // enforcing its own limit. `run_with_budget` gets one run-wide ledger that
+    // is the only authority for every managed allocation.
+    let authority = if config.legacy {
+        MemoryAuthority::pools()
+    } else {
+        MemoryAuthority::shared(MemoryLedger::new(config.budget.memory))
+    };
+    let soft_ledger = authority.ledger().cloned();
     let mut stack: Vec<Value> = Vec::new();
     let scoped = program.version == crate::bytecode::V8;
-    let mut arena = if scoped {
+    let mut arena = (if scoped {
         Arena::<Value>::new_scoped(arena_byte_limit)
     } else {
         Arena::<Value>::new(arena_byte_limit)
-    };
-    let mut strings = if scoped {
-        StringPool::new_scoped(&program.constants, arena_byte_limit)
-    } else {
-        StringPool::new(&program.constants, arena_byte_limit)
-    };
-    let mut rc = RcHeap::new(rc_byte_limit);
-    let mut own = OwnHeap::new(own_byte_limit);
+    })
+    .with_memory_ledger(authority.clone());
+    let mut strings = StringPool::with_memory_ledger(
+        &program.constants,
+        arena_byte_limit,
+        scoped,
+        authority.clone(),
+    );
+    let mut rc = RcHeap::with_memory_ledger(rc_byte_limit, authority.clone());
+    let mut own = OwnHeap::with_memory_ledger(own_byte_limit, authority);
     let track_refs = matches!(
         program.version,
         crate::bytecode::V5 | crate::bytecode::V6 | crate::bytecode::V7 | crate::bytecode::V8
@@ -100,13 +114,14 @@ pub(super) fn run_impl<W: Write>(
     let mut local_owners = vec![root_owner; initial_slots];
     let mut slot_budget = if program.version == crate::bytecode::V8 {
         Some(SlotBudget::new(
-            budget.config.stack.hard,
+            budget.config.stack,
             root_local_slots,
             if program.entry_function.is_some() {
                 BudgetScopeKind::Function
             } else {
                 BudgetScopeKind::Run
             },
+            warning,
         )?)
     } else {
         None
@@ -119,6 +134,12 @@ pub(super) fn run_impl<W: Write>(
     loop {
         let ins = program.code[ip];
         let position = program.positions[ip];
+        budget.check_time(position, warning)?;
+        // The memory soft warning only exists for a shared run; legacy runs have
+        // no ledger and no warning channel to consult.
+        if let Some(ledger) = &soft_ledger {
+            ledger.check_soft(position, warning)?;
+        }
         let structural = matches!(
             ins,
             Instruction::EnterScope(..)
@@ -159,7 +180,12 @@ pub(super) fn run_impl<W: Write>(
                     .get(function + 1)
                     .map_or(info.locals, |summary| summary.root_local_slots);
                 let (budget_root, budget_depth) = if let Some(slot_budget) = &mut slot_budget {
-                    slot_budget.push_frame(callee_root_slots, after_argument_transfer, position)?
+                    slot_budget.push_frame(
+                        callee_root_slots,
+                        after_argument_transfer,
+                        position,
+                        warning,
+                    )?
                 } else {
                     (0, 0)
                 };
@@ -192,7 +218,7 @@ pub(super) fn run_impl<W: Write>(
             }
             Instruction::EnterScope(scope_id, local_base, local_slots, _) => {
                 if let Some(slot_budget) = &mut slot_budget {
-                    slot_budget.enter(scope_id, local_slots, stack.len(), position)?;
+                    slot_budget.enter(scope_id, local_slots, stack.len(), position, warning)?;
                 }
                 let start = base
                     .checked_add(local_base)
@@ -779,6 +805,7 @@ pub(super) fn run_impl<W: Write>(
                         value_slot_limit,
                         track_refs,
                         slot_budget: &mut slot_budget,
+                        warning,
                         local_owners: &mut local_owners,
                     },
                 )?;
@@ -1025,8 +1052,8 @@ pub(super) fn run_impl<W: Write>(
                 push_value(&mut stack, locals.len(), value_slot_limit, result, position)?;
             }
         }
-        if let Some(slot_budget) = &slot_budget {
-            slot_budget.check_operands(stack.len(), position)?;
+        if let Some(slot_budget) = &mut slot_budget {
+            slot_budget.check_operands(stack.len(), position, warning)?;
         }
     }
 }

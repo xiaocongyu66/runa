@@ -1,4 +1,5 @@
 use crate::arena::{Arena, ArenaError, Handle};
+use crate::budget::MemoryAuthority;
 use crate::scope::{EXTERNAL_OWNER, ScopeOwnership};
 use crate::{Error, Position, Program};
 use std::borrow::Cow;
@@ -75,10 +76,11 @@ struct StringSlab {
     used_bytes: u64,
     quota_bytes: u64,
     ownership: ScopeOwnership,
+    memory: MemoryAuthority,
 }
 
 impl StringSlab {
-    fn new(quota_bytes: u64) -> Self {
+    fn new(quota_bytes: u64, memory: MemoryAuthority) -> Self {
         Self {
             slots: Vec::new(),
             free_slots: Vec::new(),
@@ -86,6 +88,7 @@ impl StringSlab {
             used_bytes: 0,
             quota_bytes,
             ownership: ScopeOwnership::new(),
+            memory,
         }
     }
 
@@ -123,7 +126,9 @@ impl StringSlab {
             .used_bytes
             .checked_add(bytes)
             .ok_or_else(|| resource_err(position, "runtime string quota overflow"))?;
-        if total > self.quota_bytes {
+        // One authority decides: the shared ledger across the run, or this pool's own
+        // quota. Never both, never neither.
+        if self.memory.is_pools() && total > self.quota_bytes {
             return Err(resource_err(position, "runtime string quota exceeded"));
         }
         let additional = usize::from(self.free_slots.is_empty());
@@ -170,12 +175,25 @@ impl StringSlab {
                 "runtime string handle range exhausted",
             ));
         }
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // Preflight so a rejection happens before the slot is touched.
+            ledger
+                .would_charge(bytes)
+                .map_err(|error| ledger.exhausted(position, error))?;
+        }
         self.ownership
             .record(slot)
             .map_err(|_| resource_err(position, "runtime string scope allocation failed"))?;
         entry.value = Some(value);
         entry.bytes = bytes;
         self.live_strings += 1;
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // Committed last, exactly where the pool's own byte count is, so a
+            // failure anywhere above leaves both untouched.
+            ledger
+                .try_charge(bytes)
+                .map_err(|error| ledger.exhausted(position, error))?;
+        }
         self.used_bytes = total;
         Ok(Self::encode(slot, generation))
     }
@@ -192,10 +210,20 @@ impl StringSlab {
                 .value
                 .take()
                 .ok_or_else(|| resource_err(position, "invalid runtime string handle"))?;
+            let bytes = entry.bytes;
             self.used_bytes = self
                 .used_bytes
-                .checked_sub(entry.bytes)
+                .checked_sub(bytes)
                 .ok_or_else(|| resource_err(position, "runtime string quota underflow"))?;
+            if let MemoryAuthority::Shared(ledger) = &self.memory {
+                // Only the real release point refunds, exactly once per allocation.
+                // Refunding an uncharged amount is reported, not panicked, and the
+                // refund sits directly beside the pool decrement so no fallible
+                // step can leave the two counters diverged.
+                ledger
+                    .refund(bytes)
+                    .map_err(|_| resource_err(position, "runtime string quota underflow"))?;
+            }
             entry.bytes = 0;
             entry.generation = entry.generation.wrapping_add(1) & SCOPED_STRING_GEN_MASK;
             self.live_strings = self
@@ -280,10 +308,22 @@ impl StringSlab {
             .value
             .take()
             .ok_or_else(|| resource_err(position, "invalid runtime string handle"))?;
+        let bytes = entry.bytes;
         self.used_bytes = self
             .used_bytes
-            .checked_sub(entry.bytes)
+            .checked_sub(bytes)
             .ok_or_else(|| resource_err(position, "runtime string quota underflow"))?;
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // A real release point, exactly like scope teardown: an externally
+            // owned string leaving its owner must return its bytes. Missing it
+            // here drained the shared total on every ref-held string release.
+            // Refunding an uncharged amount is reported, not panicked, and the
+            // refund sits directly beside the pool decrement so no fallible step
+            // can leave the two counters diverged.
+            ledger
+                .refund(bytes)
+                .map_err(|_| resource_err(position, "runtime string quota underflow"))?;
+        }
         entry.bytes = 0;
         entry.generation = entry.generation.wrapping_add(1) & SCOPED_STRING_GEN_MASK;
         self.live_strings = self
@@ -305,29 +345,35 @@ pub(super) struct StringPool<'a> {
     quota_bytes: u64,
     slab: StringSlab,
     scoped: bool,
+    memory: MemoryAuthority,
 }
 
 impl<'a> StringPool<'a> {
+    #[cfg(test)]
     pub(super) fn new(constants: &'a [String], quota_bytes: u64) -> Self {
+        Self::with_memory_ledger(constants, quota_bytes, false, MemoryAuthority::pools())
+    }
+
+    pub(super) fn with_memory_ledger(
+        constants: &'a [String],
+        quota_bytes: u64,
+        scoped: bool,
+        memory: MemoryAuthority,
+    ) -> Self {
         Self {
             constants,
             runtime: Vec::new(),
             used_bytes: 0,
             quota_bytes,
-            slab: StringSlab::new(quota_bytes),
-            scoped: false,
+            slab: StringSlab::new(quota_bytes, memory.clone()),
+            scoped,
+            memory,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn new_scoped(constants: &'a [String], quota_bytes: u64) -> Self {
-        Self {
-            constants,
-            runtime: Vec::new(),
-            used_bytes: 0,
-            quota_bytes,
-            slab: StringSlab::new(quota_bytes),
-            scoped: true,
-        }
+        Self::with_memory_ledger(constants, quota_bytes, true, MemoryAuthority::pools())
     }
 
     pub(super) fn with_string<T>(&self, index: usize, f: impl FnOnce(&str) -> T) -> Option<T> {
@@ -382,11 +428,15 @@ impl<'a> StringPool<'a> {
             .ok()
             .and_then(|len| len.checked_add(STRING_HEADER_BYTES))
             .ok_or_else(|| resource_err(position, "runtime string size overflow"))?;
+        // Only runtime-allocated strings reach here: inline short strings return
+        // early above, and `constants` is borrowed read-only from the Program.
+        // One authority decides: the shared ledger across the run, or this
+        // pool's own quota. Never both, never neither.
         let total = self
             .used_bytes
             .checked_add(bytes)
             .ok_or_else(|| resource_err(position, "runtime string quota overflow"))?;
-        if total > self.quota_bytes {
+        if self.memory.is_pools() && total > self.quota_bytes {
             return Err(resource_err(position, "runtime string quota exceeded"));
         }
         let index = self
@@ -397,6 +447,13 @@ impl<'a> StringPool<'a> {
         self.runtime
             .try_reserve(1)
             .map_err(|e| resource_err(position, &format!("allocation failed: {e}")))?;
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // Charge only after the fallible reserves so a failure cannot leave
+            // a charge committed without the string it belongs to.
+            ledger
+                .try_charge(bytes)
+                .map_err(|error| ledger.exhausted(position, error))?;
+        }
         self.runtime.push(value);
         self.used_bytes = total;
         Ok(index)
@@ -500,10 +557,18 @@ pub(super) fn resource_err(p: Position, m: &str) -> Error {
 pub(super) fn arena_err(position: Position, error: ArenaError) -> Error {
     let kind = match error {
         ArenaError::QuotaExceeded
+        | ArenaError::SharedQuotaExceeded(_)
         | ArenaError::HandleOverflow
         | ArenaError::SizeOverflow
         | ArenaError::Allocation(_) => crate::ErrorKind::Resource,
         ArenaError::StageMismatch | ArenaError::StaleReservation => crate::ErrorKind::Runtime,
+    };
+    let error = match error {
+        ArenaError::SharedQuotaExceeded(detail) => {
+            return Error::at(kind, position, "shared memory budget exhausted")
+                .with_resource_detail(*detail);
+        }
+        error => error,
     };
     Error::at(kind, position, error.to_string())
 }

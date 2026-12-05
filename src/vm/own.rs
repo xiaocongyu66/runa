@@ -1,6 +1,10 @@
 use std::collections::TryReserveError;
 
 use crate::arena::Arena;
+use crate::budget::{
+    BudgetDimension, BudgetExhausted, BudgetScope, BudgetScopeKind, MemoryAuthority,
+    MemoryChargeError, MemoryLedger,
+};
 use crate::semantic::TypeId;
 use crate::{Error, ErrorKind, Position, Program};
 
@@ -57,6 +61,7 @@ pub(crate) struct OwnAllocError {
 pub(crate) enum OwnError {
     InvalidHandle,
     Quota,
+    SharedQuotaExceeded(Box<crate::BudgetExhausted>),
     SizeOverflow,
     HandleOverflow,
     Allocation(TryReserveError),
@@ -64,9 +69,21 @@ pub(crate) enum OwnError {
 
 impl OwnError {
     pub(super) fn into_error(self, position: Position) -> Error {
-        match self {
+        let error = match self {
+            Self::SharedQuotaExceeded(detail) => {
+                return Error::at(
+                    ErrorKind::Resource,
+                    position,
+                    "shared memory budget exhausted",
+                )
+                .with_resource_detail(*detail);
+            }
+            error => error,
+        };
+        match error {
             Self::InvalidHandle => Error::at(ErrorKind::Runtime, position, "invalid own handle"),
             Self::Quota => Error::at(ErrorKind::Resource, position, "own heap quota exceeded"),
+            Self::SharedQuotaExceeded(_) => unreachable!("shared budget detail is returned above"),
             Self::SizeOverflow => {
                 Error::at(ErrorKind::Resource, position, "own value size overflow")
             }
@@ -101,15 +118,22 @@ pub(crate) struct OwnHeap {
     free_head: Option<u32>,
     used_bytes: u64,
     quota_bytes: u64,
+    memory: MemoryAuthority,
 }
 
 impl OwnHeap {
+    #[cfg(test)]
     pub(super) fn new(quota_bytes: u64) -> Self {
+        Self::with_memory_ledger(quota_bytes, MemoryAuthority::pools())
+    }
+
+    pub(super) fn with_memory_ledger(quota_bytes: u64, memory: MemoryAuthority) -> Self {
         Self {
             slots: Vec::new(),
             free_head: None,
             used_bytes: 0,
             quota_bytes,
+            memory,
         }
     }
 
@@ -299,9 +323,19 @@ impl OwnHeap {
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), OwnError> {
+        // One authority decides: the shared ledger across the run, or this pool's
+        // own quota. Never both, never neither.
         let next = self.used_bytes.checked_add(bytes).ok_or(OwnError::Quota)?;
-        if next > self.quota_bytes {
-            return Err(OwnError::Quota);
+        match &self.memory {
+            MemoryAuthority::Shared(ledger) => {
+                ledger.try_charge(bytes).map_err(|error| {
+                    OwnError::SharedQuotaExceeded(Box::new(memory_detail(ledger, &error)))
+                })?;
+            }
+            MemoryAuthority::Pools if next > self.quota_bytes => {
+                return Err(OwnError::Quota);
+            }
+            MemoryAuthority::Pools => {}
         }
         self.used_bytes = next;
         Ok(())
@@ -312,7 +346,38 @@ impl OwnHeap {
             .used_bytes
             .checked_sub(bytes)
             .ok_or(OwnError::InvalidHandle)?;
+        if let MemoryAuthority::Shared(ledger) = &self.memory {
+            // Only the real release point refunds, exactly once per allocation.
+            // Refunding an uncharged amount is reported, not panicked, mirroring
+            // the pool's own underflow handling above.
+            ledger.refund(bytes).map_err(|_| OwnError::InvalidHandle)?;
+        }
         Ok(())
+    }
+}
+
+fn memory_detail(ledger: &MemoryLedger, error: &MemoryChargeError) -> BudgetExhausted {
+    let (remaining, requested) = match *error {
+        MemoryChargeError::Hard {
+            remaining,
+            requested,
+            ..
+        }
+        | MemoryChargeError::Aborted {
+            remaining,
+            requested,
+            ..
+        } => (remaining, requested),
+    };
+    BudgetExhausted {
+        scope: BudgetScope {
+            id: 0,
+            kind: BudgetScopeKind::Run,
+        },
+        dimension: BudgetDimension::Memory,
+        requested,
+        remaining,
+        limit: ledger.hard(),
     }
 }
 

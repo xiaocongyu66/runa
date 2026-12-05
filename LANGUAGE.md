@@ -242,13 +242,14 @@ print(first())         // 4
 - 虚拟机为字节码维护操作数栈、局部槽位和调用帧。函数调用为每次调用分配独立局部帧，返回时释放该帧并把返回值压回调用者操作数栈。
 - `compile` 在返回 `Program` 前通过内部验证器检查常量索引、局部槽位、函数索引、调用实参栈效果、跳转目标、栈下溢和控制流合流。V1 使用栈深验证；V2 额外跟踪操作数栈类型、局部变量初始化状态和复合类型布局；V3 在此基础上验证 Result 构造、判别、payload 提取和入口函数元数据；V4 增加扩展 mutation 路径验证；V5 增加 Ref/WeakRef/Option 类型、引用操作、显式 drop、局部 dropped 状态和类型图无环/深度检查；V6 增加 own 元数据、owned 操作数标记、局部 moved 状态、own 构造/移动/克隆/投影以及 Call/Return 所有权匹配；V7 增加 Fn 类型、函数值/闭包元数据、MakeClosure 捕获校验和 CallIndirect 调用验证。`run` 只执行已编译和验证的 `Program`，不重复验证。验证器把主程序和每个函数体当作独立区域，禁止跨区域跳转或落穿，并拒绝函数体中的 `Halt`。
 - 每条实际执行的字节码指令均计入 Budget；`run_with_budget` 按 `instruction_batch` 批量扣减，嵌入预设为 64，批处理预设为 4096。软阈值触发一次 `BudgetWarning` 回调，宿主返回 `false` 时立即中止；硬阈值返回 `Resource`。`BudgetWarning` 和 `Error::resource_detail()` 包含作用域、资源维度、已用/剩余/请求量和硬上限；指令耗尽详情中的 `requested` 是下一条指令的单步额度，`remaining` 是当前批次预扣前尚未预留的额度。旧 `run` API 保留原有错误消息且不附带结构化详情。
+- `Budget.memory` 是 `run_with_budget` 的单次运行**共享总额**，其语义是"当前同时存活的逻辑字节上限"，不是累计分配上限：arena、运行期动态字符串、RC 堆和 own 堆四类受管分配都向同一账本 charge，并在真实释放点 refund——arena/字符串在作用域退出或展开时释放并退还，RC 在最后一个强引用或弱引用生命周期结束时退还，own 在 `take`/drop 的实际消费点退还。因此长任务只需给出峰值而非历史总量；释放的额度会被后续分配复用。move、transfer 与跨作用域逃逸只转移归属，不重复收费；`memory.soft <= memory.hard` 在配置校验时检查。只有一条权威生效：附加共享账本时，各资源池自身的上限由账本统一裁定，不再做重复的池级检查；未附加账本的旧 API 才逐池检查。计费对象是已纳入逻辑计量的运行期分配：内联短字符串与 Program 常量池不计入，运行期分配的字符串才计入。超限在触发分配的指令位置返回 `Resource`，消息为 `shared memory budget exceeded`，detail 的 `dimension` 为 `Memory`，并给出 `requested`、`remaining` 与 `limit`；分配失败时账本与该资源池的用量都保持不变。软阈值在指令边界触发一次 `Memory` 维度的 `BudgetWarning`，宿主返回 `false` 即中止且当前申请未提交。**该错误不携带"哪个作用域超限"的归因信息**：detail 的 scope 固定为 run 级，宿主只能据内存维度与数量选择调大预算或终止，不能据此缩小某个作用域。旧 `run`/`run_with_value_slot_limit`/`run_with_limits`/`run_with_rc_limit`/`run_with_own_limit` 不附加共享账本，各自保持原有的独立逐池配额。
 - `run_with_value_slot_limit` 可配置 VM 活跃值槽预算，计量指令边界上的 `operand_stack.len() + locals.len()`；默认 `run` 使用 1,000,000 个槽位。超限在栈增长或函数调用位置返回 `Resource`。该逻辑计数不限制 Vec 保留容量、Rust 分配器开销、Program 常量、宿主输出缓冲或进程总内存。
 - 复合值存放在单次运行创建的 append-only arena 中，以经检查的 `u32` handle 访问。每个对象逻辑计费为 16 字节 header 加每个 `Value` 槽 16 字节；空容器仍计 header。Result 对象固定为 `[Int tag, Value payload]` 两个槽，`0` 表示 `Ok`、`1` 表示 `Err`；Option 对象同样固定为两个槽，`0` 表示 `None`、`1` 表示 `Some`，两者逻辑计费均为 48 字节。构造、深复制和 mutation 都先 preflight/stage，再原子 commit。默认 arena 逻辑上限为 64 MiB，`run_with_limits` 可调整；超限返回 `Resource`。该配额是逻辑估算，不等同于 Rust allocator RSS。
 - Ref/WeakRef 存放在独立 RC 堆中，不走 arena。slot 使用 `(generation << 32) | slot` 的 `u64` 句柄，pointee 类型存于 slot；强/弱计数使用单线程 `Cell<usize>`。live slot 逻辑计费 80 字节，dead slot 计费 16 字节，默认 RC 上限为 64 MiB，`run_with_rc_limit` 可独立调整；超限返回 `Resource`。RC 堆配额与 arena、字符串池和 VM 值槽配额分别计量。RC slot 承载 owned 树时，该树的逻辑字节也计入 RC 配额。
 - own 值存放在独立 own 堆中，聚合负载不进入 arena。slot 使用 generation-checked `u64` 句柄并记录 `TypeId`；标量/引用叶子计 8 字节，字符串计 16 字节 header 加 UTF-8 字节数，聚合节点计 16 字节 header 加子节点，slot 另计 32 字节 header。默认 own 上限为 64 MiB，`run_with_own_limit` 可独立调整；超限返回 `Resource`。own 配额与 arena、RC、字符串池和 VM 值槽配额分别计量。
 - `var` 绑定允许元素/字段 mutation，`let` 绑定禁止。嵌套路径先在 arena 外复制完整根树并更新副本，所有路径、索引、类型和配额检查成功后才提交新对象并原子写回根 local；失败时原 arena 对象、长度、已用字节和根绑定保持不变。
 - 短字符串使用 `Value` 槽内 SSO：64 位目标最多内联 7 个 UTF-8 字节，32 位目标最多内联 3 个 UTF-8 字节；内联字符串不消耗动态字符串池配额。更长常量与运行期字符串保存在单次运行的动态字符串池中，按 16 字节 header 加 UTF-8 字节数计费，并使用与 arena 相同的配置上限独立计量。Program 常量池保持不可变；动态字符串不会跨运行保留。
-- 递归调用有调用深度上限（当前为 1024 层），超过即执行失败。当前没有 tracing GC；Ref/WeakRef 由显式引用计数释放，arena、动态字符串池、剩余 RC 堆和 own 堆在运行结束时整体释放。
+- 递归调用有调用深度上限（当前为 1024 层），超过即执行失败。当前没有 tracing GC；Ref/WeakRef 由显式引用计数释放，arena、动态字符串池、剩余 RC 堆和 own 堆在运行结束时整体释放。共享内存账本只按已计入的受管资源扣减，不扫描对象图、不检测环，也不改变引用计数语义：一个由强 `Ref` 构成的引用环会继续占用账本额度，直到程序用 `WeakRef` 显式打破它。词法作用域退出不会销毁仍被引用的 Ref 或 own 值。
 - Rust 宿主 API `runa::host::HostSlab<T>` 提供 safe、generation-checked 的宿主值 slab；`HostHandle<T>` 是类型隔离的不透明句柄，释放、重用或跨类型使用不会产生 UB，失效句柄返回 `HostSlabError::StaleHandle`。该 API 当前不暴露脚本级 FFI 语法。
 
 ## 6. 错误与诊断
@@ -258,7 +259,7 @@ print(first())         // 4
 - `Lexical`：非法字符、数字格式或字符串转义；`Syntax`：语法错误；`Name`：名称解析错误，如未定义变量或重复绑定；`Type`：静态类型或绑定可变性错误。
 - `Compile`：编译阶段诊断，包括整数字面量超出 `Int` 范围、必然终止语句后的不可达源码，以及函数外 `return`、循环外 `break`/`continue` 等语义结构错误。
 - `Runtime`：VM 执行中的算术或操作错误，也用于字节码验证失败和入口 `main` 返回 `Err(E)` 的宿主呈现；验证器错误属于实现内部一致性诊断，不是脚本异常。入口 `Err` 的消息格式为 `Err(payload)`，位置使用 synthetic sentinel。
-- `Resource`：指令预算、VM 值槽、调用深度、arena 逻辑字节、RC 堆逻辑字节、own 堆逻辑字节或运行期字符串配额超限，以及无法表示的索引/长度或分配失败；位置取触发限制的指令。
+- `Resource`：指令预算、VM 值槽、调用深度、arena 逻辑字节、RC 堆逻辑字节、own 堆逻辑字节、运行期字符串配额或 `run_with_budget` 的共享内存总额超限，以及无法表示的索引/长度或分配失败；位置取触发限制的指令。
 - `HostIo`：仅表示 VM 的 `print` 写入宿主输出流失败，位置取 `print` 语句；CLI 读取源文件失败不是该类别，也不是语言 `Error`。
 - `Other`：通用保留类别。
 
